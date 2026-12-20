@@ -154,6 +154,19 @@ def gen_filename(base_name: str, template: str, dt: datetime | None = None) -> s
     return filename
 
 
+def replace_filename_prefix(file_stem: str, prefix: str, new_prefix: str) -> str | None:
+    """
+    Replaces the beginning of a file name (without extension) with `new_prefix`, keeping the rest as it is:
+    ("Replay_2026-12-20(Sunday)_10-07-41-[1920x1080@180]", "Replay", "Apex Legends")
+        -> "Apex Legends_2026-12-20(Sunday)_10-07-41-[1920x1080@180]".
+    The comparison ignores case. Returns None if the name doesn't start with the prefix (or the prefix is empty).
+    """
+    prefix = prefix.strip()
+    if not prefix or not new_prefix or not file_stem.lower().startswith(prefix.lower()):
+        return None
+    return new_prefix + file_stem[len(prefix):]
+
+
 def ensure_unique_filename(file_path: str | Path) -> Path:
     """
     Generates a unique filename by adding a numerical suffix if the file already exists.

@@ -43,6 +43,8 @@ def script_defaults(s):
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_ENABLE_HOTKEYS, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_TEMPLATE, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_ALIASES, False)
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_REPLACE_PREFIX, False)
+    obs.obs_data_set_default_string(s, PN.PROP_CLIPS_PREFIX_TO_REPLACE, "Replay")
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_GAME_NAMES, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS, False)
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_LINKS_FOLDER_PATH, str(get_base_path() / '_links'))

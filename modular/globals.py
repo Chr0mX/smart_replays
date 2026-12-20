@@ -25,7 +25,7 @@ user32 = ctypes.windll.user32
 
 
 class CONSTANTS:
-    VERSION = "1.1.0"
+    VERSION = "1.1.1"
     OBS_VERSION_STRING = obs.obs_get_version_string()
     OBS_VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)')
     OBS_VERSION = [int(i) for i in OBS_VERSION_RE.match(OBS_VERSION_STRING).groups()]
@@ -93,6 +93,8 @@ class PropertiesNames:
     TXT_CLIPS_HOTKEY_TIP = "clips_hotkey_tip"
     PROP_CLIPS_USE_TEMPLATE = "clips_use_filename_template"
     PROP_CLIPS_FILENAME_TEMPLATE = "clips_filename_template"
+    PROP_CLIPS_REPLACE_PREFIX = "clips_replace_prefix"
+    PROP_CLIPS_PREFIX_TO_REPLACE = "clips_prefix_to_replace"
     TXT_CLIPS_FILENAME_TEMPLATE_ERR = "clips_filename_template_err"
     PROP_CLIPS_SAVE_TO_FOLDER = "clips_save_to_folder"
     PROP_CLIPS_ONLY_FORCE_MODE = "clips_only_force_mode" # todo

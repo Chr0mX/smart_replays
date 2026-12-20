@@ -75,6 +75,7 @@ This option is off by default.
 ## Keeping OBS file names
 Each part can be switched off independently:
 * **Use file name template** off: the clip keeps the file name OBS gave it.
+* **Keep OBS's file name, but replace its prefix with the clip name**: `Replay_2026-12-20(Sunday)_10-07-41-[1920x1080@180].mp4` becomes `Apex Legends_2026-12-20(Sunday)_10-07-41-[1920x1080@180].mp4`. Use this when your OBS file name format has parts the script's template can't produce (resolution, FPS). Set the prefix to your OBS *Replay Buffer Filename Prefix*; a name that doesn't start with it is left unchanged. The file name template wins if both are on.
 * **Sort clips into folders** off: no per-application folder.
 * **Use aliases** off: custom names are ignored.
 * **Enable hotkeys** off: the script's hotkeys do nothing.

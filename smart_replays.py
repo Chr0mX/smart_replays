@@ -317,7 +317,7 @@ user32 = ctypes.windll.user32
 
 
 class CONSTANTS:
-    VERSION = "1.1.0"
+    VERSION = "1.1.1"
     OBS_VERSION_STRING = obs.obs_get_version_string()
     OBS_VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)')
     OBS_VERSION = [int(i) for i in OBS_VERSION_RE.match(OBS_VERSION_STRING).groups()]
@@ -385,6 +385,8 @@ class PropertiesNames:
     TXT_CLIPS_HOTKEY_TIP = "clips_hotkey_tip"
     PROP_CLIPS_USE_TEMPLATE = "clips_use_filename_template"
     PROP_CLIPS_FILENAME_TEMPLATE = "clips_filename_template"
+    PROP_CLIPS_REPLACE_PREFIX = "clips_replace_prefix"
+    PROP_CLIPS_PREFIX_TO_REPLACE = "clips_prefix_to_replace"
     TXT_CLIPS_FILENAME_TEMPLATE_ERR = "clips_filename_template_err"
     PROP_CLIPS_SAVE_TO_FOLDER = "clips_save_to_folder"
     PROP_CLIPS_ONLY_FORCE_MODE = "clips_only_force_mode" # todo
@@ -1323,6 +1325,20 @@ def setup_clip_paths_settings(group_obj):
 
     use_template = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_TEMPLATE)
     obs.obs_property_set_visible(filename_format_prop, use_template)
+
+    # ----- Replace OBS's file name prefix -----
+    obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_CLIPS_REPLACE_PREFIX,
+        description="Keep OBS's file name, but replace its prefix with the clip name "
+                    "(ignored while the file name template is used)",
+    )
+    obs.obs_properties_add_text(
+        props=group_obj,
+        name=PN.PROP_CLIPS_PREFIX_TO_REPLACE,
+        description="OBS prefix to replace (Settings -> Advanced -> Recording -> Replay Buffer Filename Prefix)",
+        type=obs.OBS_TEXT_DEFAULT
+    )
 
     # ----- Save to folders checkbox -----
     obs.obs_properties_add_bool(
@@ -2416,6 +2432,19 @@ def gen_filename(base_name: str, template: str, dt: datetime | None = None) -> s
     return filename
 
 
+def replace_filename_prefix(file_stem: str, prefix: str, new_prefix: str) -> str | None:
+    """
+    Replaces the beginning of a file name (without extension) with `new_prefix`, keeping the rest as it is:
+    ("Replay_2026-12-20(Sunday)_10-07-41-[1920x1080@180]", "Replay", "Apex Legends")
+        -> "Apex Legends_2026-12-20(Sunday)_10-07-41-[1920x1080@180]".
+    The comparison ignores case. Returns None if the name doesn't start with the prefix (or the prefix is empty).
+    """
+    prefix = prefix.strip()
+    if not prefix or not new_prefix or not file_stem.lower().startswith(prefix.lower()):
+        return None
+    return new_prefix + file_stem[len(prefix):]
+
+
 def ensure_unique_filename(file_path: str | Path) -> Path:
     """
     Generates a unique filename by adding a numerical suffix if the file already exists.
@@ -2439,7 +2468,8 @@ def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
     """
     Moves / renames the clip OBS has just saved according to the script settings.
 
-    * "Use file name template" off -> the clip keeps the file name OBS gave it.
+    * "Use file name template" off -> the clip keeps the file name OBS gave it, except that, if "replace the prefix"
+      is on, the prefix OBS put in front of it (e.g. "Replay") becomes the clip name.
     * "Sort clips into folders" off -> the clip is not put into a per-application folder.
     * If neither applies and the base path is OBS's own recording folder, the clip is left exactly where it is.
     """
@@ -2449,8 +2479,10 @@ def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
     use_template = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_TEMPLATE)
     save_to_folder = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_SAVE_TO_FOLDER)
 
-    # The clip name is only needed for the file name template and for the per-application folder.
-    clip_name = gen_clip_base_name(mode) if (use_template or save_to_folder) else ""
+    replace_prefix = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_REPLACE_PREFIX)
+
+    # The clip name is only needed for the file name template / prefix replacement and for the per-application folder.
+    clip_name = gen_clip_base_name(mode) if (use_template or replace_prefix or save_to_folder) else ""
 
     if use_template:
         filename_template = obs.obs_data_get_string(VARIABLES.script_settings,
@@ -2458,6 +2490,13 @@ def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
         filename = gen_filename(clip_name, filename_template) + old_file_path.suffix
     else:
         filename = old_file_path.name
+        if replace_prefix:
+            prefix = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_CLIPS_PREFIX_TO_REPLACE)
+            new_stem = replace_filename_prefix(old_file_path.stem, prefix, clip_name)
+            if new_stem is None:
+                _print(f'The file name "{old_file_path.name}" does not start with "{prefix}": the name is kept.')
+            else:
+                filename = new_stem + old_file_path.suffix
 
     new_folder = Path(get_base_path(script_settings=VARIABLES.script_settings))
     if save_to_folder:
@@ -2665,6 +2704,8 @@ def script_defaults(s):
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_ENABLE_HOTKEYS, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_TEMPLATE, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_ALIASES, False)
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_REPLACE_PREFIX, False)
+    obs.obs_data_set_default_string(s, PN.PROP_CLIPS_PREFIX_TO_REPLACE, "Replay")
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_GAME_NAMES, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS, False)
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_LINKS_FOLDER_PATH, str(get_base_path() / '_links'))

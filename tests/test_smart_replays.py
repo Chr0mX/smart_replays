@@ -408,6 +408,32 @@ class MoveClipTests(unittest.TestCase):
         _, new_path = sr.move_clip_file(sr.ClipNamingModes.CURRENT_PROCESS)
         self.assertEqual(new_path, self.base / "some_game" / "Replay 2025-01-01 12-00-00.mkv")
 
+    def test_replace_prefix_keeps_the_rest_of_the_obs_name(self):
+        self.clip.rename(self.base / "Replay_2026-12-20(Sunday)_10-07-41-[1920x1080@180].mp4")
+        self.clip = self.base / "Replay_2026-12-20(Sunday)_10-07-41-[1920x1080@180].mp4"
+        self.settings(**{sr.PN.PROP_CLIPS_USE_TEMPLATE: False, sr.PN.PROP_CLIPS_SAVE_TO_FOLDER: False,
+                         sr.PN.PROP_CLIPS_REPLACE_PREFIX: True})
+        _, new_path = sr.move_clip_file(sr.ClipNamingModes.CURRENT_PROCESS)
+        self.assertEqual(new_path.name, "some_game_2026-12-20(Sunday)_10-07-41-[1920x1080@180].mp4")
+        self.assertEqual(new_path.parent, self.base)
+
+    def test_replace_prefix_leaves_other_names_alone_and_template_wins(self):
+        self.settings(**{sr.PN.PROP_CLIPS_USE_TEMPLATE: False, sr.PN.PROP_CLIPS_SAVE_TO_FOLDER: False,
+                         sr.PN.PROP_CLIPS_REPLACE_PREFIX: True, sr.PN.PROP_CLIPS_PREFIX_TO_REPLACE: "Other"})
+        _, new_path = sr.move_clip_file(sr.ClipNamingModes.CURRENT_PROCESS)
+        self.assertEqual(new_path, self.clip)  # "Replay 2025-..." does not start with "Other"
+        self.settings(**{sr.PN.PROP_CLIPS_SAVE_TO_FOLDER: False, sr.PN.PROP_CLIPS_REPLACE_PREFIX: True,
+                         sr.PN.PROP_CLIPS_PREFIX_TO_REPLACE: "Replay"})
+        _, new_path = sr.move_clip_file(sr.ClipNamingModes.CURRENT_PROCESS)
+        self.assertEqual(new_path.name, "some_game_clip.mkv")
+
+    def test_replace_filename_prefix(self):
+        f = sr.replace_filename_prefix
+        self.assertEqual(f("replay_x", "Replay", "Apex"), "Apex_x")
+        self.assertEqual(f("Replay", " Replay ", "Apex"), "Apex")
+        for args in (("Clip_x", "Replay", "Apex"), ("Replay_x", "", "Apex"), ("Replay_x", "Replay", "")):
+            self.assertIsNone(f(*args))
+
     def test_everything_off_leaves_the_clip_untouched(self):
         self.settings(**{sr.PN.PROP_CLIPS_USE_TEMPLATE: False, sr.PN.PROP_CLIPS_SAVE_TO_FOLDER: False})
         with mock.patch.object(sr, "gen_clip_base_name") as gen:

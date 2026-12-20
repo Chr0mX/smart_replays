@@ -14,7 +14,7 @@
 
 from .globals import VARIABLES, CONSTANTS, PN, ClipNamingModes
 from .obs_related import get_last_replay_file_name, get_base_path
-from .clipname_gen import gen_clip_base_name, gen_filename, ensure_unique_filename
+from .clipname_gen import gen_clip_base_name, gen_filename, ensure_unique_filename, replace_filename_prefix
 from .tech import _print, create_hard_link
 
 from pathlib import Path
@@ -26,7 +26,8 @@ def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
     """
     Moves / renames the clip OBS has just saved according to the script settings.
 
-    * "Use file name template" off -> the clip keeps the file name OBS gave it.
+    * "Use file name template" off -> the clip keeps the file name OBS gave it, except that, if "replace the prefix"
+      is on, the prefix OBS put in front of it (e.g. "Replay") becomes the clip name.
     * "Sort clips into folders" off -> the clip is not put into a per-application folder.
     * If neither applies and the base path is OBS's own recording folder, the clip is left exactly where it is.
     """
@@ -36,8 +37,10 @@ def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
     use_template = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_TEMPLATE)
     save_to_folder = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_SAVE_TO_FOLDER)
 
-    # The clip name is only needed for the file name template and for the per-application folder.
-    clip_name = gen_clip_base_name(mode) if (use_template or save_to_folder) else ""
+    replace_prefix = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_REPLACE_PREFIX)
+
+    # The clip name is only needed for the file name template / prefix replacement and for the per-application folder.
+    clip_name = gen_clip_base_name(mode) if (use_template or replace_prefix or save_to_folder) else ""
 
     if use_template:
         filename_template = obs.obs_data_get_string(VARIABLES.script_settings,
@@ -45,6 +48,13 @@ def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
         filename = gen_filename(clip_name, filename_template) + old_file_path.suffix
     else:
         filename = old_file_path.name
+        if replace_prefix:
+            prefix = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_CLIPS_PREFIX_TO_REPLACE)
+            new_stem = replace_filename_prefix(old_file_path.stem, prefix, clip_name)
+            if new_stem is None:
+                _print(f'The file name "{old_file_path.name}" does not start with "{prefix}": the name is kept.')
+            else:
+                filename = new_stem + old_file_path.suffix
 
     new_folder = Path(get_base_path(script_settings=VARIABLES.script_settings))
     if save_to_folder:

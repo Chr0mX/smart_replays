@@ -226,6 +226,20 @@ def setup_clip_paths_settings(group_obj):
     use_template = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_TEMPLATE)
     obs.obs_property_set_visible(filename_format_prop, use_template)
 
+    # ----- Replace OBS's file name prefix -----
+    obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_CLIPS_REPLACE_PREFIX,
+        description="Keep OBS's file name, but replace its prefix with the clip name "
+                    "(ignored while the file name template is used)",
+    )
+    obs.obs_properties_add_text(
+        props=group_obj,
+        name=PN.PROP_CLIPS_PREFIX_TO_REPLACE,
+        description="OBS prefix to replace (Settings -> Advanced -> Recording -> Replay Buffer Filename Prefix)",
+        type=obs.OBS_TEXT_DEFAULT
+    )
+
     # ----- Save to folders checkbox -----
     obs.obs_properties_add_bool(
         props=group_obj,
