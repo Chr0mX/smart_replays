@@ -69,7 +69,7 @@ Executable names rarely match game titles (`project8.exe` is *Deadlock*). When *
 * Epic Games: `%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item`;
 * GOG Galaxy: `HKLM\SOFTWARE\WOW6432Node\GOG.com\Games`.
 
-Priority: your [custom names](#custom-names) first, then the launcher's game name, then the `.exe` name. Characters that are not allowed in file names are replaced (`DOOM: The Dark Ages` -> `DOOM - The Dark Ages`). Games from other launchers keep their `.exe` name; add a custom name for them. The list is read once, in the background, when the script loads (or when you enable the option). Nothing is scanned while you play or save a clip; a game installed later needs the **Rescan installed games** button or an OBS restart.
+Priority: your [custom names](#custom-names) first, then the launcher's game name, then the `.exe` name. Characters that are not allowed in file names are replaced (`DOOM: The Dark Ages` -> `DOOM - The Dark Ages`). The optional **Also use installed programs from Windows** switch adds the Windows "Uninstall" list, which most other clients (EA app, Ubisoft Connect, Battle.net, Riot, Rockstar, Wargaming, HoYoPlay...) fill in for their games; it can also contain non-game apps, so it is off by default and has the lowest priority. Anything not found keeps its `.exe` name; add a custom name for it. The list is read once, in the background, when the script loads (or when you enable the option). Nothing is scanned while you play or save a clip; a game installed later needs the **Rescan installed games** button or an OBS restart.
 This option is off by default.
 
 ## Keeping OBS file names
@@ -160,3 +160,6 @@ This script function helps to solve this problem.
 <p style="text-align: center; font-size: 30px"><b>⭐ Like this script? ⭐</b></p>
 <p style="text-align: center; font-size: 20px"><b>😎Consider giving the repository a star 😎</b></p>
 </div>
+
+## Releases
+Pushing a tag such as `v1.1.0` (it must match `VERSION` in `modular/globals.py`) runs the tests, rebuilds `smart_replays.py` with `build_script.py`, checks that the committed file is up to date and attaches it to a GitHub release.

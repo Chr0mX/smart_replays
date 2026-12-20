@@ -171,12 +171,18 @@ def setup_clip_paths_settings(group_obj):
         name=PN.PROP_CLIPS_DETECT_GAME_NAMES,
         description="Use game names from Steam / Epic Games / GOG instead of .exe names",
     )
+    obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS,
+        description="Also use installed programs from Windows (EA app, Ubisoft Connect, Battle.net, Riot, Rockstar, "
+                    "Wargaming, HoYoPlay... may include non-game apps)",
+    )
     obs.obs_properties_add_text(
         props=group_obj,
         name=PN.TXT_CLIPS_GAME_NAMES_DESC,
         description="Games are recognised by their install folder, so any .exe inside it gets the game's name "
                     "(e.g. project8.exe -> Deadlock). Your aliases still take priority. "
-                    "Games from other launchers keep their .exe name: add an alias for them.",
+                    "Anything not found keeps its .exe name: add an alias for it.",
         type=obs.OBS_TEXT_INFO
     )
     obs.obs_properties_add_text(

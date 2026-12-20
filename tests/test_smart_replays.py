@@ -255,6 +255,39 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(idx.lookup(r"C:\Ok\ok.exe").name, "Ok")
 
 
+class WindowsProgramsTests(unittest.TestCase):
+    def test_record_filtering(self):
+        p = sr.parse_uninstall_record
+        ok = p({"DisplayName": "VALORANT", "InstallLocation": '"C:\\Riot Games\\VALORANT\\"', "Publisher": "Riot Games"})
+        self.assertEqual((ok.name, ok.install_dir, ok.source), ("VALORANT", "C:\\Riot Games\\VALORANT", "windows"))
+        bad = [
+            {"DisplayName": "Microsoft Visual C++ 2015 Redistributable", "InstallLocation": "C:\\X"},
+            {"DisplayName": "Steam App 1422450", "InstallLocation": "C:\\X"},
+            {"DisplayName": "Hidden", "InstallLocation": "C:\\X", "SystemComponent": 1},
+            {"DisplayName": "Office", "InstallLocation": "C:\\X", "Publisher": "Microsoft Corporation"},
+            {"DisplayName": "No folder", "InstallLocation": ""},
+            {"DisplayName": "Broad", "InstallLocation": "C:\\Program Files"},
+            {"DisplayName": "Broad", "InstallLocation": "C:\\Program Files (x86)\\"},
+            {"DisplayName": "Root", "InstallLocation": "D:\\"},
+            {"DisplayName": None, "InstallLocation": "C:\\X"},
+        ]
+        for rec in bad:
+            self.assertIsNone(p(rec), rec)
+
+    def test_launcher_entries_beat_windows_entries_and_option_is_switchable(self):
+        recs = [{"DisplayName": "Windows Name", "InstallLocation": "C:\\G\\Game"}]
+        idx = sr.build_game_index([lambda: [sr.GameEntry("Steam Name", "C:\\G\\Game", "steam")],
+                                   lambda: sr.discover_windows_programs(recs)])
+        self.assertEqual(idx.lookup("C:\\G\\Game\\g.exe").name, "Steam Name")
+
+        cache = sr.GameIndexCache()
+        self.assertTrue(cache.configure(False))
+        self.assertFalse(cache.configure(False))
+        self.assertEqual(len(cache._discoverers), 3)
+        self.assertTrue(cache.configure(True))
+        self.assertEqual(len(cache._discoverers), 4)
+
+
 class GameIndexCacheTests(unittest.TestCase):
     def test_lookup_never_scans(self):
         calls = []

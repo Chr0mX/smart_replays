@@ -122,6 +122,7 @@ def rescan_games_callback(p, prop):
     """
     Re-reads the installed games from Steam / Epic Games / GOG and shows how many were found.
     """
+    GAME_INDEX_CACHE.configure(obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS))
     GAME_INDEX_CACHE.get(force=True)
     obs.obs_property_set_description(obs.obs_properties_get(p, PN.TXT_CLIPS_GAME_NAMES_FOUND),
                                      GAME_INDEX_CACHE.describe())

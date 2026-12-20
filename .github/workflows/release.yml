@@ -1,0 +1,70 @@
+name: Build and release
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build the one-file script
+        run: python build_script.py
+
+      - name: Check that the committed smart_replays.py is up to date
+        run: |
+          git diff --exit-code -- smart_replays.py || {
+            echo "::error::smart_replays.py is not what build_script.py produces from modular/. Run build_script.py and commit the result."
+            exit 1
+          }
+
+      - name: Check that the script compiles
+        run: python -m py_compile smart_replays.py
+
+      - name: Check that the tag matches the script version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n 's/^ *VERSION = "\(.*\)"$/\1/p' modular/globals.py)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match CONSTANTS.VERSION v$version in modular/globals.py"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smart_replays
+          path: smart_replays.py
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: smart_replays
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" smart_replays.py \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

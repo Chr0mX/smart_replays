@@ -101,6 +101,7 @@ class PropertiesNames:
     TXT_CLIPS_LINKS_FOLDER_PATH_WARNING = "clips_links_folder_path_warning"
     PROP_CLIPS_USE_ALIASES = "clips_use_aliases"
     PROP_CLIPS_DETECT_GAME_NAMES = "clips_detect_game_names"
+    PROP_CLIPS_DETECT_WINDOWS_PROGRAMS = "clips_detect_windows_programs"
     TXT_CLIPS_GAME_NAMES_DESC = "clips_game_names_desc"
     TXT_CLIPS_GAME_NAMES_FOUND = "clips_game_names_found"
     BTN_CLIPS_RESCAN_GAMES = "clips_rescan_games_btn"

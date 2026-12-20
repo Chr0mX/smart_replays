@@ -15,7 +15,7 @@
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from threading import Lock, Thread
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 import json
 import os
 import re
@@ -357,6 +357,83 @@ def discover_gog_games() -> list[GameEntry]:
     return entries
 
 
+# Windows "Uninstall" list: nearly every client (EA app, Ubisoft Connect, Battle.net, Riot, Rockstar, Wargaming,
+# HoYoPlay...) registers the games it installs here with a DisplayName and an InstallLocation. Not every game or
+# launcher does, and a few entries are not games, hence the filters below and the lowest priority.
+UNINSTALL_PRIORITY = 5
+_UNINSTALL_KEYS = (
+    ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ("HKLM", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ("HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+)
+_UNINSTALL_VALUES = ("DisplayName", "InstallLocation", "Publisher", "SystemComponent")
+_NOT_A_GAME_RE = re.compile(r"redistributable|runtime|visual c\+\+|\.net|driver|update|redist|\bsdk\b|^steam app \d+$",
+                            re.IGNORECASE)
+_TOO_BROAD_FOLDERS = frozenset({"program files", "program files (x86)", "windows", "programdata", "users",
+                                "system32", "common files", "windowsapps"})
+
+
+def parse_uninstall_record(record: dict[str, Any]) -> GameEntry | None:
+    """
+    Turns one Uninstall-list record into an entry, or None if it is not usable as a game
+    (system component, runtime / driver / SDK, Microsoft's own products, or a folder that is too broad).
+    """
+    name, location = record.get("DisplayName"), record.get("InstallLocation")
+    if not (isinstance(name, str) and name.strip() and isinstance(location, str)):
+        return None
+    name, location = name.strip(), location.strip().strip('"').rstrip("\\/")
+    if not location or record.get("SystemComponent") == 1 or _NOT_A_GAME_RE.search(name):
+        return None
+    publisher = record.get("Publisher")
+    if isinstance(publisher, str) and publisher.strip().lower() == "microsoft corporation":
+        return None
+    pure = PureWindowsPath(location)
+    if not pure.name or (pure.name.lower() in _TOO_BROAD_FOLDERS and len(pure.parts) <= 2):
+        return None
+    return GameEntry(name, location, "windows", UNINSTALL_PRIORITY)
+
+
+def read_uninstall_records() -> Iterator[dict[str, Any]]:
+    try:
+        import winreg
+    except ImportError:
+        return
+    for hive_name, path in _UNINSTALL_KEYS:
+        hive = winreg.HKEY_LOCAL_MACHINE if hive_name == "HKLM" else winreg.HKEY_CURRENT_USER
+        try:
+            root = winreg.OpenKey(hive, path)
+        except OSError:
+            continue
+        with root:
+            index = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(root, index)
+                except OSError:
+                    break
+                index += 1
+                record: dict[str, Any] = {}
+                try:
+                    with winreg.OpenKey(root, sub_name) as sub_key:
+                        for value_name in _UNINSTALL_VALUES:
+                            try:
+                                record[value_name] = winreg.QueryValueEx(sub_key, value_name)[0]
+                            except OSError:
+                                pass
+                except OSError:
+                    continue
+                yield record
+
+
+def discover_windows_programs(records: Iterable[dict[str, Any]] | None = None) -> list[GameEntry]:
+    entries = []
+    for record in (read_uninstall_records() if records is None else records):
+        entry = parse_uninstall_record(record)
+        if entry:
+            entries.append(entry)
+    return entries
+
+
 def build_game_index(discoverers: Iterable[Discoverer] | None = None) -> GameIndex:
     """
     Runs every discoverer; a failing launcher never prevents the others from being read.
@@ -382,9 +459,25 @@ class GameIndexCache:
 
     def __init__(self, discoverers: Iterable[Discoverer] | None = None):
         self._discoverers = discoverers
+        self._windows_programs: bool | None = None
         self._lock = Lock()
         self._index: GameIndex | None = None
         self._building = False
+
+    def configure(self, windows_programs: bool) -> bool:
+        """
+        Chooses whether the Windows Uninstall list is read too. Changing it drops the current index.
+        Not for caches built with explicit discoverers. Returns True if the index was dropped.
+        """
+        if windows_programs == self._windows_programs:
+            return False
+        self._windows_programs = windows_programs
+        self._discoverers = [discover_steam_games, discover_epic_games, discover_gog_games]
+        if windows_programs:
+            self._discoverers.append(discover_windows_programs)
+        with self._lock:
+            self._index = None
+        return True
 
     def get(self, force: bool = False) -> GameIndex:
         with self._lock:

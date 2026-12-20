@@ -38,9 +38,10 @@ from pathlib import PureWindowsPath
 from collections import deque
 from collections import defaultdict
 from urllib.request import urlopen
+from typing import Any
 from typing import Callable
 from typing import Iterable
-from typing import Any
+from typing import Iterator
 from datetime import datetime
 from ctypes import wintypes
 from contextlib import suppress
@@ -392,6 +393,7 @@ class PropertiesNames:
     TXT_CLIPS_LINKS_FOLDER_PATH_WARNING = "clips_links_folder_path_warning"
     PROP_CLIPS_USE_ALIASES = "clips_use_aliases"
     PROP_CLIPS_DETECT_GAME_NAMES = "clips_detect_game_names"
+    PROP_CLIPS_DETECT_WINDOWS_PROGRAMS = "clips_detect_windows_programs"
     TXT_CLIPS_GAME_NAMES_DESC = "clips_game_names_desc"
     TXT_CLIPS_GAME_NAMES_FOUND = "clips_game_names_found"
     BTN_CLIPS_RESCAN_GAMES = "clips_rescan_games_btn"
@@ -853,6 +855,83 @@ def discover_gog_games() -> list[GameEntry]:
     return entries
 
 
+# Windows "Uninstall" list: nearly every client (EA app, Ubisoft Connect, Battle.net, Riot, Rockstar, Wargaming,
+# HoYoPlay...) registers the games it installs here with a DisplayName and an InstallLocation. Not every game or
+# launcher does, and a few entries are not games, hence the filters below and the lowest priority.
+UNINSTALL_PRIORITY = 5
+_UNINSTALL_KEYS = (
+    ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ("HKLM", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ("HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+)
+_UNINSTALL_VALUES = ("DisplayName", "InstallLocation", "Publisher", "SystemComponent")
+_NOT_A_GAME_RE = re.compile(r"redistributable|runtime|visual c\+\+|\.net|driver|update|redist|\bsdk\b|^steam app \d+$",
+                            re.IGNORECASE)
+_TOO_BROAD_FOLDERS = frozenset({"program files", "program files (x86)", "windows", "programdata", "users",
+                                "system32", "common files", "windowsapps"})
+
+
+def parse_uninstall_record(record: dict[str, Any]) -> GameEntry | None:
+    """
+    Turns one Uninstall-list record into an entry, or None if it is not usable as a game
+    (system component, runtime / driver / SDK, Microsoft's own products, or a folder that is too broad).
+    """
+    name, location = record.get("DisplayName"), record.get("InstallLocation")
+    if not (isinstance(name, str) and name.strip() and isinstance(location, str)):
+        return None
+    name, location = name.strip(), location.strip().strip('"').rstrip("\\/")
+    if not location or record.get("SystemComponent") == 1 or _NOT_A_GAME_RE.search(name):
+        return None
+    publisher = record.get("Publisher")
+    if isinstance(publisher, str) and publisher.strip().lower() == "microsoft corporation":
+        return None
+    pure = PureWindowsPath(location)
+    if not pure.name or (pure.name.lower() in _TOO_BROAD_FOLDERS and len(pure.parts) <= 2):
+        return None
+    return GameEntry(name, location, "windows", UNINSTALL_PRIORITY)
+
+
+def read_uninstall_records() -> Iterator[dict[str, Any]]:
+    try:
+        import winreg
+    except ImportError:
+        return
+    for hive_name, path in _UNINSTALL_KEYS:
+        hive = winreg.HKEY_LOCAL_MACHINE if hive_name == "HKLM" else winreg.HKEY_CURRENT_USER
+        try:
+            root = winreg.OpenKey(hive, path)
+        except OSError:
+            continue
+        with root:
+            index = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(root, index)
+                except OSError:
+                    break
+                index += 1
+                record: dict[str, Any] = {}
+                try:
+                    with winreg.OpenKey(root, sub_name) as sub_key:
+                        for value_name in _UNINSTALL_VALUES:
+                            try:
+                                record[value_name] = winreg.QueryValueEx(sub_key, value_name)[0]
+                            except OSError:
+                                pass
+                except OSError:
+                    continue
+                yield record
+
+
+def discover_windows_programs(records: Iterable[dict[str, Any]] | None = None) -> list[GameEntry]:
+    entries = []
+    for record in (read_uninstall_records() if records is None else records):
+        entry = parse_uninstall_record(record)
+        if entry:
+            entries.append(entry)
+    return entries
+
+
 def build_game_index(discoverers: Iterable[Discoverer] | None = None) -> GameIndex:
     """
     Runs every discoverer; a failing launcher never prevents the others from being read.
@@ -878,9 +957,25 @@ class GameIndexCache:
 
     def __init__(self, discoverers: Iterable[Discoverer] | None = None):
         self._discoverers = discoverers
+        self._windows_programs: bool | None = None
         self._lock = Lock()
         self._index: GameIndex | None = None
         self._building = False
+
+    def configure(self, windows_programs: bool) -> bool:
+        """
+        Chooses whether the Windows Uninstall list is read too. Changing it drops the current index.
+        Not for caches built with explicit discoverers. Returns True if the index was dropped.
+        """
+        if windows_programs == self._windows_programs:
+            return False
+        self._windows_programs = windows_programs
+        self._discoverers = [discover_steam_games, discover_epic_games, discover_gog_games]
+        if windows_programs:
+            self._discoverers.append(discover_windows_programs)
+        with self._lock:
+            self._index = None
+        return True
 
     def get(self, force: bool = False) -> GameIndex:
         with self._lock:
@@ -1174,12 +1269,18 @@ def setup_clip_paths_settings(group_obj):
         name=PN.PROP_CLIPS_DETECT_GAME_NAMES,
         description="Use game names from Steam / Epic Games / GOG instead of .exe names",
     )
+    obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS,
+        description="Also use installed programs from Windows (EA app, Ubisoft Connect, Battle.net, Riot, Rockstar, "
+                    "Wargaming, HoYoPlay... may include non-game apps)",
+    )
     obs.obs_properties_add_text(
         props=group_obj,
         name=PN.TXT_CLIPS_GAME_NAMES_DESC,
         description="Games are recognised by their install folder, so any .exe inside it gets the game's name "
                     "(e.g. project8.exe -> Deadlock). Your aliases still take priority. "
-                    "Games from other launchers keep their .exe name: add an alias for them.",
+                    "Anything not found keeps its .exe name: add an alias for it.",
         type=obs.OBS_TEXT_INFO
     )
     obs.obs_properties_add_text(
@@ -1737,6 +1838,7 @@ def rescan_games_callback(p, prop):
     """
     Re-reads the installed games from Steam / Epic Games / GOG and shows how many were found.
     """
+    GAME_INDEX_CACHE.configure(obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS))
     GAME_INDEX_CACHE.get(force=True)
     obs.obs_property_set_description(obs.obs_properties_get(p, PN.TXT_CLIPS_GAME_NAMES_FOUND),
                                      GAME_INDEX_CACHE.describe())
@@ -2564,6 +2666,7 @@ def script_defaults(s):
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_TEMPLATE, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_ALIASES, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_GAME_NAMES, False)
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS, False)
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_LINKS_FOLDER_PATH, str(get_base_path() / '_links'))
 
     # obs.obs_data_set_default_int(s, PN.PROP_VIDEOS_NAMING_MODE, VideoNamingModes.MOST_RECORDED_PROCESS.value)
@@ -2600,6 +2703,7 @@ def script_update(settings):
     _print(obs.obs_data_get_json(VARIABLES.script_settings))
     # Read the launchers' install records now (script load / option enabled), never while saving a clip in-game.
     if obs.obs_data_get_bool(settings, PN.PROP_CLIPS_DETECT_GAME_NAMES):
+        GAME_INDEX_CACHE.configure(obs.obs_data_get_bool(settings, PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS))
         GAME_INDEX_CACHE.prewarm()
     _print("Script updated")
 
