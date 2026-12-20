@@ -223,6 +223,7 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(sorted(e.name for e in entries), ["Game One", "Game: Two"])
 
             cache = sr.GameIndexCache([lambda: sr.discover_steam_games(root)])
+            cache.get()
             exe = lib2 / "steamapps" / "common" / "Two" / "bin" / "two.exe"
             self.assertEqual(cache.lookup(exe), "Game - Two")  # sanitized for use as a folder / file name
 
