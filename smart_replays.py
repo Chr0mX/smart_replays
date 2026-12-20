@@ -317,7 +317,7 @@ user32 = ctypes.windll.user32
 
 
 class CONSTANTS:
-    VERSION = "1.1.1"
+    VERSION = "1.1.2"
     OBS_VERSION_STRING = obs.obs_get_version_string()
     OBS_VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)')
     OBS_VERSION = [int(i) for i in OBS_VERSION_RE.match(OBS_VERSION_STRING).groups()]
@@ -1204,6 +1204,14 @@ Example: 00, 01, …, 53</td></tr>
 </table>"""
 
 
+def add_tip(prop, text: str):
+    """
+    Long explanations go into the tooltip: a long label widens OBS's whole label column and squeezes the controls.
+    """
+    obs.obs_property_set_long_description(prop, text)
+    return prop
+
+
 def setup_clip_paths_settings(group_obj):
     # ----- Clips base path -----
     base_path_prop = obs.obs_properties_add_path(
@@ -1251,11 +1259,11 @@ def setup_clip_paths_settings(group_obj):
     )
 
     # ----- Hotkeys -----
-    obs.obs_properties_add_bool(
+    add_tip(obs.obs_properties_add_bool(
         props=group_obj,
         name=PN.PROP_CLIPS_ENABLE_HOTKEYS,
-        description="Enable hotkeys for each naming mode",
-    )
+        description="Enable naming mode hotkeys",
+    ), "Lets the hotkeys set in File -> Settings -> Hotkeys save a clip with a specific naming mode.")
 
     t = obs.obs_properties_add_text(
         props=group_obj,
@@ -1266,17 +1274,17 @@ def setup_clip_paths_settings(group_obj):
     obs.obs_property_text_set_info_type(t, obs.OBS_TEXT_INFO_WARNING)
 
     # ----- Game names -----
-    obs.obs_properties_add_bool(
+    add_tip(obs.obs_properties_add_bool(
         props=group_obj,
         name=PN.PROP_CLIPS_DETECT_GAME_NAMES,
-        description="Use game names from Steam / Epic Games / GOG instead of .exe names",
-    )
-    obs.obs_properties_add_bool(
+        description="Use game names instead of .exe names",
+    ), "Reads the install records of Steam, Epic Games and GOG once, when the script loads.")
+    add_tip(obs.obs_properties_add_bool(
         props=group_obj,
         name=PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS,
-        description="Also use installed programs from Windows (EA app, Ubisoft Connect, Battle.net, Riot, Rockstar, "
-                    "Wargaming, HoYoPlay... may include non-game apps)",
-    )
+        description="Also use installed programs from Windows",
+    ), "Adds the Windows installed-programs list, which the EA app, Ubisoft Connect, Battle.net, Riot, Rockstar, "
+       "Wargaming, HoYoPlay... fill in for their games. May contain non-game apps.")
     obs.obs_properties_add_text(
         props=group_obj,
         name=PN.TXT_CLIPS_GAME_NAMES_DESC,
@@ -1299,11 +1307,11 @@ def setup_clip_paths_settings(group_obj):
     )
 
     # ----- Clip file name format -----
-    use_template_prop = obs.obs_properties_add_bool(
+    use_template_prop = add_tip(obs.obs_properties_add_bool(
         props=group_obj,
         name=PN.PROP_CLIPS_USE_TEMPLATE,
-        description="Use file name template (off: keep the file name OBS gives to the clip)",
-    )
+        description="Use file name template",
+    ), "Off: the clip keeps the file name OBS gave it.")
 
     filename_format_prop = obs.obs_properties_add_text(
         props=group_obj,
@@ -1327,24 +1335,24 @@ def setup_clip_paths_settings(group_obj):
     obs.obs_property_set_visible(filename_format_prop, use_template)
 
     # ----- Replace OBS's file name prefix -----
-    obs.obs_properties_add_bool(
+    add_tip(obs.obs_properties_add_bool(
         props=group_obj,
         name=PN.PROP_CLIPS_REPLACE_PREFIX,
-        description="Keep OBS's file name, but replace its prefix with the clip name "
-                    "(ignored while the file name template is used)",
-    )
-    obs.obs_properties_add_text(
+        description="Replace OBS name prefix with clip name",
+    ), "Keeps OBS's file name but replaces its beginning (e.g. \"Replay\") with the clip name. "
+       "Ignored while the file name template is used.")
+    add_tip(obs.obs_properties_add_text(
         props=group_obj,
         name=PN.PROP_CLIPS_PREFIX_TO_REPLACE,
-        description="OBS prefix to replace (Settings -> Advanced -> Recording -> Replay Buffer Filename Prefix)",
+        description="Prefix to replace",
         type=obs.OBS_TEXT_DEFAULT
-    )
+    ), "Your OBS Replay Buffer Filename Prefix (Settings -> Advanced -> Recording).")
 
     # ----- Save to folders checkbox -----
     obs.obs_properties_add_bool(
         props=group_obj,
         name=PN.PROP_CLIPS_SAVE_TO_FOLDER,
-        description="Sort clips into folders by application or scene",
+        description="Sort clips into folders",
     )
 
     # ----- Create links -----
@@ -1586,11 +1594,11 @@ def setup_popup_notification_settings(group_obj):
 
 
 def setup_aliases_settings(group_obj):
-    obs.obs_properties_add_bool(
+    add_tip(obs.obs_properties_add_bool(
         props=group_obj,
         name=PN.PROP_CLIPS_USE_ALIASES,
-        description="Use aliases (off: clips are named after the .exe or the game)",
-    )
+        description="Use aliases",
+    ), "Off: clips are named after the .exe or the game, and the list below is ignored.")
 
     obs.obs_properties_add_text(
         props=group_obj,
