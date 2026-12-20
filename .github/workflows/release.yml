@@ -6,6 +6,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update, e.g. v1.1.0 (must match VERSION in modular/globals.py)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -37,11 +42,13 @@ jobs:
         run: python -m py_compile smart_replays.py
 
       - name: Check that the tag matches the script version
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           version=$(sed -n 's/^ *VERSION = "\(.*\)"$/\1/p' modular/globals.py)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match CONSTANTS.VERSION v$version in modular/globals.py"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match CONSTANTS.VERSION v$version in modular/globals.py"
             exit 1
           fi
 
@@ -53,7 +60,7 @@ jobs:
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -62,9 +69,15 @@ jobs:
         with:
           name: smart_replays
 
-      - name: Create the GitHub release
+      - name: Create the GitHub release, or update the file of an existing one
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release create "$GITHUB_REF_NAME" smart_replays.py \
-            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" smart_replays.py --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            # --target makes GitHub create the tag at this commit when it does not exist yet.
+            gh release create "$TAG" smart_replays.py --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" --generate-notes --target "$GITHUB_SHA"
+          fi
