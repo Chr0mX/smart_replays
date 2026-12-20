@@ -255,7 +255,7 @@ class DiscoveryTests(unittest.TestCase):
 
 
 class GameIndexCacheTests(unittest.TestCase):
-    def test_miss_rescans_only_after_refresh_interval(self):
+    def test_lookup_never_scans(self):
         calls = []
 
         def discover():
@@ -263,13 +263,32 @@ class GameIndexCacheTests(unittest.TestCase):
             return [sr.GameEntry("G", r"C:\G", "steam")]
 
         cache = sr.GameIndexCache([discover])
+        self.assertIsNone(cache.lookup(r"C:\G\g.exe"))  # not built yet: no scan, no answer
+        self.assertEqual(calls, [])
+        cache.get()
         self.assertEqual(cache.lookup(r"C:\G\g.exe"), "G")
         self.assertIsNone(cache.lookup(r"C:\Unknown\u.exe"))
-        self.assertEqual(len(calls), 1, "a miss on a fresh index must not rescan")
+        self.assertEqual(len(calls), 1, "a miss must not rescan")
+        cache.get(force=True)
+        self.assertEqual(len(calls), 2)
 
-        cache.get().built_at = time.monotonic() - sr.GAME_INDEX_REFRESH_SECONDS - 1
-        self.assertIsNone(cache.lookup(r"C:\Unknown\u.exe"))
-        self.assertEqual(len(calls), 2, "a miss on an old index must rescan once")
+    def test_prewarm_builds_once_in_background(self):
+        calls = []
+        cache = sr.GameIndexCache([lambda: calls.append(1) or [sr.GameEntry("G", r"C:\G", "steam")]])
+        self.assertTrue(cache.prewarm())
+        deadline = time.monotonic() + 5
+        while cache._index is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(cache.lookup(r"C:\G\g.exe"), "G")
+        self.assertFalse(cache.prewarm())
+        self.assertEqual(len(calls), 1)
+
+    def test_script_update_prewarms_only_when_enabled(self):
+        with mock.patch.object(sr.GAME_INDEX_CACHE, "prewarm") as prewarm:
+            sr.script_update(fresh_settings())
+            prewarm.assert_not_called()
+            sr.script_update(fresh_settings(**{sr.PN.PROP_CLIPS_DETECT_GAME_NAMES: True}))
+            prewarm.assert_called_once()
 
     def test_describe(self):
         cache = sr.GameIndexCache([lambda: [sr.GameEntry("A", r"C:\A", "steam"), sr.GameEntry("B", r"C:\B", "gog")]])

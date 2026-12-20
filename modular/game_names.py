@@ -14,7 +14,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from threading import Lock
+from threading import Lock, Thread
 from typing import Callable, Iterable
 import json
 import os
@@ -36,7 +36,6 @@ import time
 
 
 GAME_NAME_MAX_LENGTH = 100
-GAME_INDEX_REFRESH_SECONDS = 600  # a lookup miss re-scans the launchers at most this often (new installs)
 
 _CHARS_TO_DASH = "/\\|"
 _CHARS_TO_DROP = '"<>*?%'
@@ -385,6 +384,7 @@ class GameIndexCache:
         self._discoverers = discoverers
         self._lock = Lock()
         self._index: GameIndex | None = None
+        self._building = False
 
     def get(self, force: bool = False) -> GameIndex:
         with self._lock:
@@ -392,16 +392,34 @@ class GameIndexCache:
                 self._index = build_game_index(self._discoverers)
             return self._index
 
+    def prewarm(self) -> bool:
+        """
+        Builds the index in a background thread unless it already exists or is being built.
+        Meant for script start-up, so that nothing is read from disk or the registry while a game is running.
+        """
+        if self._index is not None or self._building:
+            return False
+        self._building = True
+
+        def work():
+            try:
+                self.get()
+            finally:
+                self._building = False
+
+        Thread(target=work, daemon=True).start()
+        return True
+
     def lookup(self, executable_path: str | Path) -> str | None:
         """
-        Returns the sanitized game name for an executable, or None if it is not inside any known game folder.
-        On a miss the launchers are re-scanned (at most every GAME_INDEX_REFRESH_SECONDS) to catch new installs.
+        Returns the sanitized game name for an executable, or None if it is not inside any known game folder
+        or the index has not been built yet. It NEVER scans: the launchers are read only by `prewarm()` (script
+        start-up / enabling the option) and by the "Rescan installed games" button (`get(force=True)`).
         """
-        index = self.get()
+        index = self._index
+        if index is None:
+            return None
         entry = index.lookup(executable_path)
-        if entry is None and index.built_at is not None \
-                and time.monotonic() - index.built_at >= GAME_INDEX_REFRESH_SECONDS:
-            entry = self.get(force=True).lookup(executable_path)
         if entry is None:
             return None
         return sanitize_game_name(entry.name) or None

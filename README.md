@@ -69,7 +69,7 @@ Executable names rarely match game titles (`project8.exe` is *Deadlock*). When *
 * Epic Games: `%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item`;
 * GOG Galaxy: `HKLM\SOFTWARE\WOW6432Node\GOG.com\Games`.
 
-Priority: your [custom names](#custom-names) first, then the launcher's game name, then the `.exe` name. Characters that are not allowed in file names are replaced (`DOOM: The Dark Ages` -> `DOOM - The Dark Ages`). Games from other launchers keep their `.exe` name; add a custom name for them. The list is read on first use and again after a clip of an unknown app if it is older than 10 minutes; the **Rescan installed games** button reads it right away.
+Priority: your [custom names](#custom-names) first, then the launcher's game name, then the `.exe` name. Characters that are not allowed in file names are replaced (`DOOM: The Dark Ages` -> `DOOM - The Dark Ages`). Games from other launchers keep their `.exe` name; add a custom name for them. The list is read once, in the background, when the script loads (or when you enable the option). Nothing is scanned while you play or save a clip; a game installed later needs the **Rescan installed games** button or an OBS restart.
 This option is off by default.
 
 ## Keeping OBS file names

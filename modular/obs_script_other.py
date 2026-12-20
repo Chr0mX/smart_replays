@@ -14,6 +14,7 @@
 
 from .globals import VARIABLES, CONSTANTS, ClipNamingModes, VideoNamingModes, PopupPathDisplayModes, PN
 from .popup_themes import DEFAULT_THEME, DEFAULT_THEME_ID
+from .game_names import GAME_INDEX_CACHE
 
 from .tech import _print
 from .obs_related import get_base_path
@@ -77,6 +78,9 @@ def script_update(settings):
 
     VARIABLES.script_settings = settings
     _print(obs.obs_data_get_json(VARIABLES.script_settings))
+    # Read the launchers' install records now (script load / option enabled), never while saving a clip in-game.
+    if obs.obs_data_get_bool(settings, PN.PROP_CLIPS_DETECT_GAME_NAMES):
+        GAME_INDEX_CACHE.prewarm()
     _print("Script updated")
 
 
