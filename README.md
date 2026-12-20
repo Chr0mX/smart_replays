@@ -80,7 +80,7 @@ Each part can be switched off independently:
 * **Enable hotkeys** off: the script's hotkeys do nothing.
 
 With the template and the folder sorting both off and the base path equal to OBS's recording path, the clip is not touched at all.
-(The first four switches default to the behaviour of earlier versions; the game names switch defaults to off.)
+All of these switches (and game names) are off by default, so a fresh install leaves OBS's clips alone until you opt in.
 
 ## Hotkeys
 You can register any hotkeys for any of the modes.

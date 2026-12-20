@@ -302,7 +302,7 @@ class ClipNameTests(unittest.TestCase):
         with mock.patch.object(sr, "get_active_window_pid", return_value=1), \
                 mock.patch.object(sr, "get_executable_path", return_value=self.EXE), \
                 mock.patch.object(sr.GAME_INDEX_CACHE, "lookup", lookup):
-            fresh_settings()  # defaults: aliases on, game names off
+            fresh_settings(**{sr.PN.PROP_CLIPS_USE_ALIASES: True})
             self.assertEqual(sr.gen_clip_base_name(sr.ClipNamingModes.CURRENT_PROCESS), "DeadLock")
             lookup.assert_not_called()
 
@@ -332,10 +332,18 @@ class MoveClipTests(unittest.TestCase):
         sr.VARIABLES.aliases = {}
 
     def settings(self, **kw):
+        on = {sr.PN.PROP_CLIPS_USE_TEMPLATE: True, sr.PN.PROP_CLIPS_SAVE_TO_FOLDER: True,
+              sr.PN.PROP_CLIPS_USE_ALIASES: True, sr.PN.PROP_CLIPS_ENABLE_HOTKEYS: True}
         return fresh_settings(**{sr.PN.PROP_CLIPS_BASE_PATH: str(self.base),
-                                 sr.PN.PROP_CLIPS_FILENAME_TEMPLATE: "%NAME_clip", **kw})
+                                 sr.PN.PROP_CLIPS_FILENAME_TEMPLATE: "%NAME_clip", **on, **kw})
 
-    def test_defaults_keep_the_old_behaviour(self):
+    def test_factory_defaults_leave_the_clip_untouched(self):
+        fresh_settings(**{sr.PN.PROP_CLIPS_BASE_PATH: str(self.base)})
+        _, new_path = sr.move_clip_file(sr.ClipNamingModes.CURRENT_PROCESS)
+        self.assertEqual(new_path, self.clip)
+        self.assertEqual([p.name for p in self.base.iterdir()], [self.clip.name])
+
+    def test_all_features_on_rename_and_sort(self):
         self.settings()
         _, new_path = sr.move_clip_file(sr.ClipNamingModes.CURRENT_PROCESS)
         self.assertEqual(new_path, self.base / "some_game" / "some_game_clip.mkv")
@@ -379,6 +387,9 @@ class MoveClipTests(unittest.TestCase):
 class DefaultsTests(unittest.TestCase):
     def test_new_features_are_opt_in(self):
         s = fresh_settings()
+        for name in (sr.PN.PROP_CLIPS_SAVE_TO_FOLDER, sr.PN.PROP_CLIPS_ENABLE_HOTKEYS,
+                     sr.PN.PROP_CLIPS_USE_TEMPLATE, sr.PN.PROP_CLIPS_USE_ALIASES):
+            self.assertFalse(s.get(name, None), name)
         self.assertFalse(s.get(sr.PN.PROP_CLIPS_DETECT_GAME_NAMES, None))
         self.assertFalse(s.get(sr.PN.PROP_NOTIFY_CLIPS_ON_SUCCESS, None))
         self.assertFalse(s.get(sr.PN.PROP_POPUP_CLIPS_ON_SUCCESS, None))

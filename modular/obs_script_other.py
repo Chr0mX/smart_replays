@@ -37,12 +37,11 @@ def script_defaults(s):
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_BASE_PATH, str(get_base_path()))
     obs.obs_data_set_default_int(s, PN.PROP_CLIPS_NAMING_MODE, ClipNamingModes.CURRENT_PROCESS.value)
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_FILENAME_TEMPLATE, CONSTANTS.DEFAULT_FILENAME_FORMAT)
-    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_SAVE_TO_FOLDER, True)
-    # The three switches below default to the behaviour of previous versions. Uncheck them to keep OBS's own naming.
-    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_ENABLE_HOTKEYS, True)
-    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_TEMPLATE, True)
-    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_ALIASES, True)
-    # New in 1.1.0: opt-in.
+    # All naming features are opt-in: with the defaults OBS's own file names and folder are left untouched.
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_SAVE_TO_FOLDER, False)
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_ENABLE_HOTKEYS, False)
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_TEMPLATE, False)
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_ALIASES, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_GAME_NAMES, False)
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_LINKS_FOLDER_PATH, str(get_base_path() / '_links'))
 
