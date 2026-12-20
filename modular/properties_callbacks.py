@@ -16,7 +16,9 @@ from .exceptions import *
 from .globals import VARIABLES, CONSTANTS, PN
 from .clipname_gen import gen_filename
 from .obs_related import get_base_path
-from .script_helpers import load_aliases
+from .script_helpers import load_aliases, play_notification_sound, show_popup
+from .game_names import GAME_INDEX_CACHE
+from .popup_themes import CUSTOM_THEME_ID
 
 from datetime import datetime
 from pathlib import Path
@@ -101,6 +103,60 @@ def check_filename_template_callback(p, prop, data):
     except:
         obs.obs_property_set_visible(error_text, True)
     return True
+
+
+def update_template_visibility(p, prop, data):
+    """
+    Shows the file name template field only while "Use file name template" is checked.
+    """
+    use_template = obs.obs_data_get_bool(data, PN.PROP_CLIPS_USE_TEMPLATE)
+    obs.obs_property_set_visible(obs.obs_properties_get(p, PN.PROP_CLIPS_FILENAME_TEMPLATE), use_template)
+    if not use_template:
+        obs.obs_property_set_visible(obs.obs_properties_get(p, PN.TXT_CLIPS_FILENAME_TEMPLATE_ERR), False)
+    else:
+        check_filename_template_callback(p, prop, data)
+    return True
+
+
+def rescan_games_callback(p, prop):
+    """
+    Re-reads the installed games from Steam / Epic Games / GOG and shows how many were found.
+    """
+    GAME_INDEX_CACHE.get(force=True)
+    obs.obs_property_set_description(obs.obs_properties_get(p, PN.TXT_CLIPS_GAME_NAMES_FOUND),
+                                     GAME_INDEX_CACHE.describe())
+    return True
+
+
+def play_success_sound_callback(*args):
+    play_notification_sound(True)
+    return False
+
+
+def play_failure_sound_callback(*args):
+    play_notification_sound(False)
+    return False
+
+
+def update_popup_theme_visibility(p, prop, data):
+    """
+    Shows the custom color fields only for the "Custom" popup theme.
+    """
+    is_custom = obs.obs_data_get_string(data, PN.PROP_POPUP_THEME) == CUSTOM_THEME_ID
+    for name in (PN.PROP_POPUP_CUSTOM_BG, PN.PROP_POPUP_CUSTOM_TEXT, PN.PROP_POPUP_CUSTOM_SUCCESS,
+                 PN.PROP_POPUP_CUSTOM_FAILURE, PN.TXT_POPUP_CUSTOM_HINT):
+        obs.obs_property_set_visible(obs.obs_properties_get(p, name), is_custom)
+    return True
+
+
+def preview_popup_success_callback(*args):
+    show_popup("Clip saved", "Clip saved to C:\\Videos\\Some Game\\Some Game_01.01.2025_12-00-00.mp4", True)
+    return False
+
+
+def preview_popup_failure_callback(*args):
+    show_popup("Clip not saved", "More in the logs.", False)
+    return False
 
 
 def update_links_path_prop_visibility(p, prop, data):

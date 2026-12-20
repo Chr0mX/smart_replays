@@ -70,12 +70,14 @@ def get_executable_path(pid: int) -> Path:
 
 def play_sound(path: str | Path):
     """
-    Plays sound using windows engine.
+    Plays a .wav file using windows engine (asynchronously).
+    SND_FILENAME makes sure the string is only ever treated as a file path, SND_NODEFAULT prevents the system
+    "default beep" from playing instead of a missing file.
 
     :param path: path to sound (.wav)
     """
     with suppress(Exception):
-        winsound.PlaySound(str(path), winsound.SND_ASYNC)
+        winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
 
 
 def get_time_since_last_input() -> int:
@@ -88,7 +90,7 @@ def get_time_since_last_input() -> int:
     if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(last_input_info)):
         current_time = GetTickCount64()
         idle_time_ms = current_time - last_input_info.dwTime
-        return idle_time_ms // 1000
+        return max(idle_time_ms // 1000, 0)
     return 0
 
 

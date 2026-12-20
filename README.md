@@ -29,11 +29,13 @@ This script also has additional functionality, such as sound and pop-up notifica
     - the name of an active app (.exe file name) at the moment of clip saving
     - the name of an app (.exe file name) that was active most of the time during the clip recording
     - the name of the current scene
+* [Game names from Steam / Epic Games / GOG instead of .exe names (opt-in)](#game-names)
 * [Ability to set hotkeys for each of the modes above](#hotkeys)
 * [Ability to set clip file name template](#clip-filename-template)
 * [Ability to set custom clip names for individual applications/folders](#custom-names)
-* [Sound notifications with the ability to set your own sound](#sound-notifications)
-* [Pop-up NVIDIA-like notifications](#pop-up-notifications)
+* [Sound notifications with the ability to set your own sound (a built-in sound is used by default)](#sound-notifications)
+* [Pop-up NVIDIA-like notifications with themes](#pop-up-notifications)
+* [Every naming feature can be switched off to keep OBS's own file names](#keeping-obs-file-names)
 * [Cyclic restart of replay buffer](#cyclic-buffer-restarting)
 * [Automatic restarting the replay buffer after clip saving](#restarting-the-replay-buffer-after-saving-a-clip)
 
@@ -60,6 +62,25 @@ There are 3 modes of clip title naming:
 * by the name of the current OBS scene
 
 ![different_modes](https://github.com/user-attachments/assets/b0755804-ccdf-424b-99b7-991d82364b3f)
+
+## Game names
+Executable names rarely match game titles (`project8.exe` is *Deadlock*). When **Use game names from Steam / Epic Games / GOG** is enabled, the script reads the install records of the launchers and names a clip after the game whose install folder contains the active `.exe`:
+* Steam: `steamapps\appmanifest_*.acf` of every Steam library (listed in `libraryfolders.vdf`);
+* Epic Games: `%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item`;
+* GOG Galaxy: `HKLM\SOFTWARE\WOW6432Node\GOG.com\Games`.
+
+Priority: your [custom names](#custom-names) first, then the launcher's game name, then the `.exe` name. Characters that are not allowed in file names are replaced (`DOOM: The Dark Ages` -> `DOOM - The Dark Ages`). Games from other launchers keep their `.exe` name; add a custom name for them. The list is read on first use and again after a clip of an unknown app if it is older than 10 minutes; the **Rescan installed games** button reads it right away.
+This option is off by default.
+
+## Keeping OBS file names
+Each part can be switched off independently:
+* **Use file name template** off: the clip keeps the file name OBS gave it.
+* **Sort clips into folders** off: no per-application folder.
+* **Use aliases** off: custom names are ignored.
+* **Enable hotkeys** off: the script's hotkeys do nothing.
+
+With the template and the folder sorting both off and the base path equal to OBS's recording path, the clip is not touched at all.
+(The first four switches default to the behaviour of earlier versions; the game names switch defaults to off.)
 
 ## Hotkeys
 You can register any hotkeys for any of the modes.
@@ -104,12 +125,15 @@ The script provides the ability to import and export a list of custom names.
 
 ## Sound notifications
 You can set custom `.wav` sounds on successful and unsuccessful clip saves.
+If the path is empty (or the file doesn't exist) a built-in sound is played: a short rising chime on success, a lower falling one on failure. The **Play** buttons let you try them.
 
 ![sound_notifications](https://github.com/user-attachments/assets/d6fdb925-58ab-4453-9c80-9b30957d7e79)
 
 
 ## Pop-up notifications
 You can enable pop-up notifications, which are the same as Nvidia Shadow Play (or not ._.)
+
+The **Theme** list changes their colors: *NVIDIA (default)*, *Light*, *Midnight blue*, *Amethyst* or *Custom colors* (background, message text, success and failure accents as `#RRGGBB`). The **Preview** buttons show a pop-up with the current settings.
 
 ![popup_success](https://github.com/user-attachments/assets/0a4cc1bb-4780-4c86-918a-efeaf2b023f5)
 

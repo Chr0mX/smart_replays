@@ -18,11 +18,56 @@ from .exceptions import AliasInvalidFormat, AliasInvalidCharacters, AliasPathAlr
 from .globals import ConfigTypes, PopupPathDisplayModes
 from .obs_related import get_obs_config
 from .tech import play_sound, _print
+from .default_sounds import SOUND_SUCCESS, SOUND_FAILURE, pick_sound_file
+from .popup_themes import PopupTheme, resolve_popup_theme, theme_to_json, DEFAULT_THEME_ID
 
 from pathlib import Path
 import os
 import obspython as obs
 import subprocess
+import traceback
+
+
+def get_popup_theme() -> PopupTheme:
+    """
+    Returns the pop-up theme chosen in the script settings.
+    """
+    settings = VARIABLES.script_settings
+    theme_id = obs.obs_data_get_string(settings, PN.PROP_POPUP_THEME) or DEFAULT_THEME_ID
+    return resolve_popup_theme(theme_id,
+                               obs.obs_data_get_string(settings, PN.PROP_POPUP_CUSTOM_BG),
+                               obs.obs_data_get_string(settings, PN.PROP_POPUP_CUSTOM_TEXT),
+                               obs.obs_data_get_string(settings, PN.PROP_POPUP_CUSTOM_SUCCESS),
+                               obs.obs_data_get_string(settings, PN.PROP_POPUP_CUSTOM_FAILURE))
+
+
+def show_popup(title: str, text: str, success: bool):
+    """
+    Shows a pop-up notification in the selected theme.
+    The pop-up is a separate process (this script run as __main__): Tkinter can't live in the OBS process.
+    """
+    python_exe = os.path.join(get_obs_config("Python", "Path64bit", str, ConfigTypes.USER), "pythonw.exe")
+    theme = get_popup_theme()
+    accent = theme.success if success else theme.failure
+    subprocess.Popen([python_exe, __file__, title, text, accent, theme_to_json(theme)])
+
+
+def play_notification_sound(success: bool):
+    """
+    Plays the user's sound for success / failure, or the built-in one if no file is set or the file doesn't exist.
+    """
+    prop = PN.PROP_NOTIFY_CLIPS_ON_SUCCESS_PATH if success else PN.PROP_NOTIFY_CLIPS_ON_FAILURE_PATH
+    custom_path = obs.obs_data_get_string(VARIABLES.script_settings, prop)
+    try:
+        path, is_default = pick_sound_file(custom_path, SOUND_SUCCESS if success else SOUND_FAILURE)
+    except Exception:
+        _print("Couldn't prepare the notification sound.")
+        _print(traceback.format_exc())
+        return
+
+    if is_default and custom_path.strip():
+        _print(f"Sound file {custom_path} doesn't exist. The built-in sound is used.")
+    play_sound(path)
 
 
 def notify(success: bool, clip_path: Path, path_display_mode: PopupPathDisplayModes):
@@ -31,7 +76,6 @@ def notify(success: bool, clip_path: Path, path_display_mode: PopupPathDisplayMo
     """
     sound_notifications = obs.obs_data_get_bool(VARIABLES.script_settings, PN.GR_SOUND_NOTIFICATION_SETTINGS)
     popup_notifications = obs.obs_data_get_bool(VARIABLES.script_settings, PN.GR_POPUP_NOTIFICATION_SETTINGS)
-    python_exe = os.path.join(get_obs_config("Python", "Path64bit", str, ConfigTypes.USER), "pythonw.exe")
 
     if path_display_mode == PopupPathDisplayModes.JUST_FILE:
         clip_path = clip_path.name
@@ -42,18 +86,16 @@ def notify(success: bool, clip_path: Path, path_display_mode: PopupPathDisplayMo
 
     if success:
         if sound_notifications and obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_NOTIFY_CLIPS_ON_SUCCESS):
-            path = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_NOTIFY_CLIPS_ON_SUCCESS_PATH)
-            play_sound(path)
+            play_notification_sound(True)
 
         if popup_notifications and obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_POPUP_CLIPS_ON_SUCCESS):
-            subprocess.Popen([python_exe, __file__, "Clip saved", f"Clip saved to {clip_path}"])
+            show_popup("Clip saved", f"Clip saved to {clip_path}", True)
     else:
         if sound_notifications and obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_NOTIFY_CLIPS_ON_FAILURE):
-            path = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_NOTIFY_CLIPS_ON_FAILURE_PATH)
-            play_sound(path)
+            play_notification_sound(False)
 
         if popup_notifications and obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_POPUP_CLIPS_ON_FAILURE):
-            subprocess.Popen([python_exe, __file__, "Clip not saved", f"More in the logs.", "#C00000"])
+            show_popup("Clip not saved", "More in the logs.", False)
 
 
 def load_aliases(script_settings_dict: dict):

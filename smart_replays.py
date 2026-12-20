@@ -12,39 +12,142 @@
 #  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 #  GNU Affero General Public License for more details.
 
+import json
+import re
 import tkinter as tk
 import time
 import sys
 import ctypes
-import re
-import json
 import traceback
-import webbrowser
 import os
+import io
+import math
+import struct
+import tempfile
+import wave
+import webbrowser
 import winsound
 import subprocess
+from dataclasses import dataclass
 from tkinter import font as f
 from enum import Enum
 from threading import Lock
 from threading import Thread
 from pathlib import Path
+from pathlib import PureWindowsPath
 from collections import deque
 from collections import defaultdict
 from urllib.request import urlopen
+from typing import Callable
+from typing import Iterable
+from typing import Any
 from datetime import datetime
 from ctypes import wintypes
 from contextlib import suppress
-from typing import Any
 
 if __name__ != '__main__':
     import obspython as obs
+
+
+# -------------------- popup_themes.py --------------------
+# This module is pure (no obspython, no tkinter, no relative imports): it is placed BEFORE the `ui` section in the
+# one-file script, because the pop-up process (the script run as __main__) needs it before anything else is defined.
+
+HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+
+# The pop-up window uses this exact color as its "transparent" color key, so no theme color may be equal to it.
+POPUP_TRANSPARENT_KEY = "#000001"
+
+
+@dataclass(frozen=True)
+class PopupTheme:
+    bg: str  # window background
+    text: str  # message text
+    success: str  # accent (title + side bar) of "clip saved"
+    failure: str  # accent (title + side bar) of "clip not saved"
+
+
+CUSTOM_THEME_ID = "custom"
+DEFAULT_THEME_ID = "nvidia"
+
+# {theme id: (label shown in OBS, theme)}. The "nvidia" values are what the pop-up used before themes existed.
+POPUP_THEMES: dict[str, tuple[str, PopupTheme]] = {
+    "nvidia": ("NVIDIA (default)", PopupTheme(bg="#000000", text="#FFFFFF", success="#78B900", failure="#C00000")),
+    "light": ("Light", PopupTheme(bg="#F2F2F2", text="#1A1A1A", success="#2E7D32", failure="#C62828")),
+    "midnight": ("Midnight blue", PopupTheme(bg="#0B1220", text="#E6EDF7", success="#4FC3F7", failure="#FF5252")),
+    "amethyst": ("Amethyst", PopupTheme(bg="#14101F", text="#F0EAFB", success="#B388FF", failure="#FF4D6D")),
+}
+
+DEFAULT_THEME: PopupTheme = POPUP_THEMES[DEFAULT_THEME_ID][1]
+
+
+def normalize_hex_color(value: object, fallback: str) -> str:
+    """
+    Returns `value` as an upper-case "#RRGGBB" string, or `fallback` if it is not a valid 6-digit hex color.
+    The leading "#" is optional in the input. The transparency key color is shifted by one step so a user color can
+    never make the pop-up window see-through.
+    """
+    if not isinstance(value, str):
+        return fallback
+    m = HEX_COLOR_RE.match(value.strip())
+    if not m:
+        return fallback
+    color = "#" + m.group(1).upper()
+    if color == POPUP_TRANSPARENT_KEY.upper():
+        color = "#000000"
+    return color
+
+
+def resolve_popup_theme(theme_id: str | None,
+                        custom_bg: str | None = None,
+                        custom_text: str | None = None,
+                        custom_success: str | None = None,
+                        custom_failure: str | None = None) -> PopupTheme:
+    """
+    Builds the theme for a theme id. Unknown ids fall back to the default theme.
+    For the custom theme every invalid color falls back to the default theme's color.
+    """
+    if theme_id == CUSTOM_THEME_ID:
+        base = DEFAULT_THEME
+        return PopupTheme(
+            bg=normalize_hex_color(custom_bg, base.bg),
+            text=normalize_hex_color(custom_text, base.text),
+            success=normalize_hex_color(custom_success, base.success),
+            failure=normalize_hex_color(custom_failure, base.failure),
+        )
+    return POPUP_THEMES.get(theme_id or "", POPUP_THEMES[DEFAULT_THEME_ID])[1]
+
+
+def theme_to_json(theme: PopupTheme) -> str:
+    return json.dumps({"bg": theme.bg, "text": theme.text, "success": theme.success, "failure": theme.failure})
+
+
+def theme_from_json(text: str | None) -> PopupTheme:
+    """
+    Parses what `theme_to_json` produced (it travels through the command line to the pop-up process).
+    Anything unparsable gives the default theme; individual bad colors fall back one by one.
+    """
+    try:
+        data = json.loads(text) if text else {}
+    except (ValueError, TypeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    base = DEFAULT_THEME
+    return PopupTheme(
+        bg=normalize_hex_color(data.get("bg"), base.bg),
+        text=normalize_hex_color(data.get("text"), base.text),
+        success=normalize_hex_color(data.get("success"), base.success),
+        failure=normalize_hex_color(data.get("failure"), base.failure),
+    )
 
 
 # -------------------- ui.py --------------------
 # This part of the script uses only when it is run as a main program, not imported by OBS.
 #
 # You can run this script to show notification:
-# python smart_replays.py <Notification Title> <Notification Text> <Notification Color>
+# python smart_replays.py <Notification Title> <Notification Text> <Accent Color> <Theme JSON>
+# The last two arguments are optional (see popup_themes.py for the theme format).
 class ScrollingText:
     def __init__(self,
                  canvas: tk.Canvas,
@@ -54,7 +157,8 @@ class ScrollingText:
                  font,
                  delay: int = 10,
                  speed=1,
-                 on_finish_callback=None):
+                 on_finish_callback=None,
+                 text_color: str = "#ffffff"):
         """
         Scrolling text widget.
 
@@ -66,6 +170,7 @@ class ScrollingText:
         :param delay: Delay between text moves (in ms)
         :param speed: scrolling speed
         :param on_finish_callback: callback function when text animation is finished
+        :param text_color: text color
         """
 
         self.canvas = canvas
@@ -80,7 +185,7 @@ class ScrollingText:
         self.text_width = font.measure(text)
         self.text_height = font.metrics("ascent") + font.metrics("descent")
         self.text_id = self.canvas.create_text(0, round(self.text_height / 2),
-                                               anchor=tk.NW, text=self.text, font=self.font, fill="#ffffff")
+                                               anchor=tk.NW, text=self.text, font=self.font, fill=text_color)
         self.text_curr_pos = start_pos
 
     def update_scroll(self):
@@ -98,11 +203,14 @@ class NotificationWindow:
     def __init__(self,
                  title: str,
                  message: str,
-                 primary_color: str = "#78B900"):
+                 primary_color: str = DEFAULT_THEME.success,
+                 bg_color: str = DEFAULT_THEME.bg,
+                 text_color: str = DEFAULT_THEME.text):
         self.title = title
         self.message = message
         self.primary_color = primary_color
-        self.bg_color = "#000000"
+        self.bg_color = bg_color
+        self.text_color = text_color
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -155,7 +263,8 @@ class NotificationWindow:
                                      font=font,
                                      delay=10,
                                      speed=2,
-                                     on_finish_callback=self.on_text_anim_finished_callback)
+                                     on_finish_callback=self.on_text_anim_finished_callback,
+                                     text_color=self.text_color)
 
 
     def animate_frame(self, frame: tk.Frame, target_w, delay: float = 0.00001, speed: int = 3):
@@ -196,8 +305,9 @@ class NotificationWindow:
 if __name__ == '__main__':
     t = sys.argv[1] if len(sys.argv) > 1 else "Test Title"
     m = sys.argv[2] if len(sys.argv) > 2 else "Test Message"
-    color = sys.argv[3] if len(sys.argv) > 3 else "#76B900"
-    NotificationWindow(t, m, color).show()
+    theme = theme_from_json(sys.argv[4] if len(sys.argv) > 4 else None)
+    color = normalize_hex_color(sys.argv[3] if len(sys.argv) > 3 else None, theme.success)
+    NotificationWindow(t, m, color, theme.bg, theme.text).show()
     sys.exit(0)
 
 
@@ -206,7 +316,7 @@ user32 = ctypes.windll.user32
 
 
 class CONSTANTS:
-    VERSION = "1.0.8.2"
+    VERSION = "1.1.0"
     OBS_VERSION_STRING = obs.obs_get_version_string()
     OBS_VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)')
     OBS_VERSION = [int(i) for i in OBS_VERSION_RE.match(OBS_VERSION_STRING).groups()]
@@ -270,7 +380,9 @@ class PropertiesNames:
     PROP_CLIPS_BASE_PATH = "clips_base_path"
     TXT_CLIPS_BASE_PATH_WARNING = "clips_base_path_warning"
     PROP_CLIPS_NAMING_MODE = "clips_naming_mode"
+    PROP_CLIPS_ENABLE_HOTKEYS = "clips_enable_hotkeys"
     TXT_CLIPS_HOTKEY_TIP = "clips_hotkey_tip"
+    PROP_CLIPS_USE_TEMPLATE = "clips_use_filename_template"
     PROP_CLIPS_FILENAME_TEMPLATE = "clips_filename_template"
     TXT_CLIPS_FILENAME_TEMPLATE_ERR = "clips_filename_template_err"
     PROP_CLIPS_SAVE_TO_FOLDER = "clips_save_to_folder"
@@ -278,6 +390,11 @@ class PropertiesNames:
     PROP_CLIPS_CREATE_LINKS = "clips_create_links"
     PROP_CLIPS_LINKS_FOLDER_PATH = "clips_links_folder_path"
     TXT_CLIPS_LINKS_FOLDER_PATH_WARNING = "clips_links_folder_path_warning"
+    PROP_CLIPS_USE_ALIASES = "clips_use_aliases"
+    PROP_CLIPS_DETECT_GAME_NAMES = "clips_detect_game_names"
+    TXT_CLIPS_GAME_NAMES_DESC = "clips_game_names_desc"
+    TXT_CLIPS_GAME_NAMES_FOUND = "clips_game_names_found"
+    BTN_CLIPS_RESCAN_GAMES = "clips_rescan_games_btn"
 
     # Videos path settings
     PROP_VIDEOS_NAMING_MODE = "videos_naming_mode"
@@ -292,6 +409,9 @@ class PropertiesNames:
     PROP_NOTIFY_CLIPS_ON_SUCCESS_PATH = "notify_clips_on_success_path"
     PROP_NOTIFY_CLIPS_ON_FAILURE = "notify_clips_on_failure"
     PROP_NOTIFY_CLIPS_ON_FAILURE_PATH = "notify_clips_on_failure_path"
+    TXT_NOTIFY_DEFAULT_SOUND_TIP = "notify_default_sound_tip"
+    BTN_NOTIFY_TEST_SUCCESS = "notify_test_success_btn"
+    BTN_NOTIFY_TEST_FAILURE = "notify_test_failure_btn"
     PROP_NOTIFY_VIDEOS_ON_SUCCESS = "notify_videos_on_success"
     PROP_NOTIFY_VIDEOS_ON_SUCCESS_PATH = "notify_videos_on_success_path"
     PROP_NOTIFY_VIDEOS_ON_FAILURE = "notify_videos_on_failure"
@@ -303,6 +423,14 @@ class PropertiesNames:
     PROP_POPUP_VIDEOS_ON_SUCCESS = "popup_videos_on_success"
     PROP_POPUP_VIDEOS_ON_FAILURE = "popup_videos_on_failure"
     PROP_POPUP_PATH_DISPLAY_MODE = "prop_popup_path_display_mode"
+    PROP_POPUP_THEME = "popup_theme"
+    PROP_POPUP_CUSTOM_BG = "popup_custom_bg"
+    PROP_POPUP_CUSTOM_TEXT = "popup_custom_text"
+    PROP_POPUP_CUSTOM_SUCCESS = "popup_custom_success"
+    PROP_POPUP_CUSTOM_FAILURE = "popup_custom_failure"
+    TXT_POPUP_CUSTOM_HINT = "popup_custom_hint"
+    BTN_POPUP_PREVIEW_SUCCESS = "popup_preview_success_btn"
+    BTN_POPUP_PREVIEW_FAILURE = "popup_preview_failure_btn"
 
     # Aliases settings
     PROP_ALIASES_LIST = "aliases_list"
@@ -387,6 +515,510 @@ def check_updates(current_version: str):  # todo: for future updates
     if latest_version and f'v{current_version}' != latest_version:
         return True
     return False
+
+
+# -------------------- game_names.py --------------------
+# Maps an executable path to the game's real name using the install data that game launchers keep on disk
+# (there is no universal "exe -> game title" list, so the launchers' own records are the source):
+#   * Steam: <library>\steamapps\appmanifest_<appid>.acf   -> "name" + "installdir" (folder in steamapps\common)
+#            <steam>\steamapps\libraryfolders.vdf          -> list of Steam library folders
+#   * Epic:  %ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item -> DisplayName + InstallLocation
+#   * GOG:   HKLM\SOFTWARE\WOW6432Node\GOG.com\Games\<id>  -> gameName + path
+# A game is recognised by its INSTALL FOLDER, so any .exe inside it (project8.exe, a launcher, a shipping exe...)
+# resolves to the same name.
+#
+# This module is pure apart from file/registry reads: no obspython and no relative imports, so it can be tested
+# without OBS. Windows-only parts (winreg) are imported lazily.
+
+
+GAME_NAME_MAX_LENGTH = 100
+GAME_INDEX_REFRESH_SECONDS = 600  # a lookup miss re-scans the launchers at most this often (new installs)
+
+_CHARS_TO_DASH = "/\\|"
+_CHARS_TO_DROP = '"<>*?%'
+_SYMBOLS_TO_DROP = "\u2122\u00ae\u00a9"  # TM, (R), (C)
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def sanitize_game_name(name: str) -> str:
+    """
+    Makes a launcher's game title safe to use as a clip name (it becomes a folder name and part of a file name).
+    Returns "" if nothing usable is left.
+
+    Characters that are illegal in Windows paths are replaced or removed; "%" is removed because the clip name is
+    substituted into a strftime template. Example: "DOOM: The Dark Ages" -> "DOOM - The Dark Ages".
+    """
+    out = []
+    for ch in name:
+        if ch.isspace():
+            out.append(" ")
+        elif ord(ch) < 32:
+            continue
+        elif ch == ":":
+            out.append(" -")
+        elif ch in _CHARS_TO_DASH:
+            out.append("-")
+        elif ch in _CHARS_TO_DROP or ch in _SYMBOLS_TO_DROP:
+            continue
+        else:
+            out.append(ch)
+
+    result = re.sub(r"\s+", " ", "".join(out)).strip(" .")
+    result = result[:GAME_NAME_MAX_LENGTH].strip(" .")
+    if result.split(".")[0].upper() in _WINDOWS_RESERVED_NAMES:
+        result += "_"
+    return result
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Valve's KeyValues text format (.vdf / .acf)
+
+_VDF_TOKEN_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|([{}])|//[^\n]*')
+_VDF_ESCAPES = {"n": "\n", "t": "\t", "\\": "\\", '"': '"'}
+
+
+def _vdf_unescape(value: str) -> str:
+    return re.sub(r"\\(.)", lambda m: _VDF_ESCAPES.get(m.group(1), m.group(0)), value)
+
+
+def parse_vdf(text: str) -> dict:
+    """
+    Parses Valve KeyValues text into nested dicts. Keys are lower-cased (Steam treats them case-insensitively);
+    values are strings or dicts. Raises ValueError on malformed input.
+    """
+    tokens: list[str] = []
+    kinds: list[str] = []  # per token: "s" (string), "{" or "}"
+    for m in _VDF_TOKEN_RE.finditer(text):
+        if m.group(1) is not None:
+            tokens.append(_vdf_unescape(m.group(1)))
+            kinds.append("s")
+        elif m.group(2) is not None:
+            tokens.append(m.group(2))
+            kinds.append(m.group(2))
+        # comments are skipped
+
+    root: dict = {}
+    stack = [root]
+    i = 0
+    while i < len(tokens):
+        kind = kinds[i]
+        if kind == "}":
+            if len(stack) == 1:
+                raise ValueError("Unbalanced '}'.")
+            stack.pop()
+            i += 1
+            continue
+        if kind != "s":
+            raise ValueError("Key expected.")
+        key = tokens[i].lower()
+        if i + 1 >= len(tokens):
+            raise ValueError("Value expected.")
+        if kinds[i + 1] == "{":
+            child: dict = {}
+            stack[-1][key] = child
+            stack.append(child)
+            i += 2
+        elif kinds[i + 1] == "s":
+            stack[-1][key] = tokens[i + 1]
+            i += 2
+        else:
+            raise ValueError("Value expected.")
+    if len(stack) != 1:
+        raise ValueError("Unbalanced '{'.")
+    return root
+
+
+def parse_steam_library_paths(vdf_text: str) -> list[str]:
+    """
+    Extracts the Steam library folders from libraryfolders.vdf. Handles both layouts:
+    new:  "libraryfolders" { "0" { "path" "D:\\\\SteamLibrary" ... } }
+    old:  "libraryfolders" { "1" "D:\\\\SteamLibrary" }
+    """
+    folders = parse_vdf(vdf_text).get("libraryfolders")
+    if not isinstance(folders, dict):
+        return []
+    paths = []
+    for key, value in folders.items():
+        if isinstance(value, dict):
+            path = value.get("path")
+        elif key.isdigit():
+            path = value
+        else:
+            path = None
+        if isinstance(path, str) and path.strip():
+            paths.append(path.strip())
+    return paths
+
+
+def parse_steam_appmanifest(acf_text: str) -> tuple[str, str] | None:
+    """
+    Extracts (game name, installdir) from an appmanifest_<appid>.acf. Returns None if either is missing.
+    """
+    state = parse_vdf(acf_text).get("appstate")
+    if not isinstance(state, dict):
+        return None
+    name, installdir = state.get("name"), state.get("installdir")
+    if isinstance(name, str) and isinstance(installdir, str) and name.strip() and installdir.strip():
+        return name.strip(), installdir.strip()
+    return None
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Index
+
+@dataclass(frozen=True)
+class GameEntry:
+    name: str  # raw title as the launcher reports it (NOT sanitized)
+    install_dir: str
+    source: str  # "steam" / "epic" / "gog"
+    priority: int = 0  # lower wins when two entries claim the same folder
+
+
+def path_key(path: str | Path) -> str:
+    """
+    Case-insensitive, separator-insensitive key of a Windows path ("D:/Games/X/" == "d:\\games\\x").
+    """
+    return str(PureWindowsPath(str(path))).rstrip("\\").lower()
+
+
+class GameIndex:
+    """
+    {install folder -> game}. `lookup` finds the game whose install folder contains the given executable.
+    """
+
+    def __init__(self):
+        self._dirs: dict[str, GameEntry] = {}
+        self.built_at: float | None = None
+
+    def __len__(self) -> int:
+        return len(self._dirs)
+
+    def add(self, entry: GameEntry) -> bool:
+        pure = PureWindowsPath(entry.install_dir)
+        if not pure.name:  # empty path or a drive root: would match everything on that drive
+            return False
+        key = path_key(entry.install_dir)
+        current = self._dirs.get(key)
+        if current is None or entry.priority < current.priority:
+            self._dirs[key] = entry
+            return True
+        return False
+
+    def lookup(self, executable_path: str | Path) -> GameEntry | None:
+        for parent in PureWindowsPath(str(executable_path)).parents:
+            if not parent.name:
+                continue
+            entry = self._dirs.get(path_key(parent))
+            if entry is not None:
+                return entry
+        return None
+
+
+Discoverer = Callable[[], Iterable[GameEntry]]
+
+
+def discover_steam_games(steam_root: str | Path | None = None) -> list[GameEntry]:
+    """
+    Reads every Steam library's appmanifests. `steam_root` is auto-detected when omitted.
+    """
+    root = Path(steam_root) if steam_root else find_steam_root()
+    if root is None:
+        return []
+
+    libraries = [root]
+    for vdf in (root / "steamapps" / "libraryfolders.vdf", root / "config" / "libraryfolders.vdf"):
+        try:
+            libraries += [Path(p) for p in parse_steam_library_paths(vdf.read_text(encoding="utf-8", errors="replace"))]
+            break
+        except (OSError, ValueError):
+            continue
+
+    entries: list[GameEntry] = []
+    seen_libraries: set[str] = set()
+    for library in libraries:
+        if path_key(library) in seen_libraries:
+            continue
+        seen_libraries.add(path_key(library))
+        steamapps = library / "steamapps"
+        try:
+            manifests = sorted(steamapps.glob("appmanifest_*.acf"))
+        except OSError:
+            continue
+        for acf in manifests:
+            try:
+                parsed = parse_steam_appmanifest(acf.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                continue
+            if parsed:
+                name, installdir = parsed
+                entries.append(GameEntry(name, str(steamapps / "common" / installdir), "steam"))
+    return entries
+
+
+def find_steam_root() -> Path | None:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+            value, _ = winreg.QueryValueEx(key, "SteamPath")
+        if isinstance(value, str) and value:
+            return Path(value)
+    except (ImportError, OSError):
+        pass
+
+    program_files = os.environ.get("ProgramFiles(x86)")
+    if program_files and (Path(program_files) / "Steam").is_dir():
+        return Path(program_files) / "Steam"
+    return None
+
+
+def parse_epic_item(item_text: str) -> GameEntry | None:
+    """
+    Parses an Epic Games Launcher manifest (*.item, JSON). DLC / add-on entries (their MainGameAppName differs
+    from their AppName) get a lower priority than the base game entry for the same folder.
+    """
+    data = json.loads(item_text.lstrip("\ufeff"))
+    if not isinstance(data, dict):
+        return None
+    name, location = data.get("DisplayName"), data.get("InstallLocation")
+    if not (isinstance(name, str) and name.strip() and isinstance(location, str) and location.strip()):
+        return None
+
+    priority = 0
+    app_name, main_app_name = data.get("AppName"), data.get("MainGameAppName")
+    if isinstance(app_name, str) and isinstance(main_app_name, str) and app_name and main_app_name \
+            and app_name != main_app_name:
+        priority = 2
+    categories = data.get("AppCategories")
+    if isinstance(categories, list) and categories and "games" not in categories:
+        priority = max(priority, 1)
+    return GameEntry(name.strip(), location.strip(), "epic", priority)
+
+
+def discover_epic_games(manifests_dir: str | Path | None = None) -> list[GameEntry]:
+    if manifests_dir is None:
+        program_data = os.environ.get("ProgramData", r"C:\ProgramData")
+        manifests_dir = Path(program_data) / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests"
+
+    entries: list[GameEntry] = []
+    try:
+        items = sorted(Path(manifests_dir).glob("*.item"))
+    except OSError:
+        return entries
+    for item in items:
+        try:
+            entry = parse_epic_item(item.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if entry:
+            entries.append(entry)
+    return entries
+
+
+def discover_gog_games() -> list[GameEntry]:
+    """
+    Reads GOG Galaxy's install records from the registry (values `gameName` and `path` of each game's key).
+    """
+    try:
+        import winreg
+    except ImportError:
+        return []
+
+    entries: list[GameEntry] = []
+    for subkey_path in (r"SOFTWARE\WOW6432Node\GOG.com\Games", r"SOFTWARE\GOG.com\Games"):
+        try:
+            games_key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey_path)
+        except OSError:
+            continue
+        with games_key:
+            index = 0
+            while True:
+                try:
+                    game_id = winreg.EnumKey(games_key, index)
+                except OSError:
+                    break
+                index += 1
+                try:
+                    with winreg.OpenKey(games_key, game_id) as game_key:
+                        name, _ = winreg.QueryValueEx(game_key, "gameName")
+                        path, _ = winreg.QueryValueEx(game_key, "path")
+                except OSError:
+                    continue
+                if isinstance(name, str) and isinstance(path, str) and name.strip() and path.strip():
+                    entries.append(GameEntry(name.strip(), path.strip(), "gog"))
+        if entries:
+            break
+    return entries
+
+
+def build_game_index(discoverers: Iterable[Discoverer] | None = None) -> GameIndex:
+    """
+    Runs every discoverer; a failing launcher never prevents the others from being read.
+    """
+    if discoverers is None:
+        discoverers = (discover_steam_games, discover_epic_games, discover_gog_games)
+
+    index = GameIndex()
+    for discover in discoverers:
+        try:
+            for entry in discover():
+                index.add(entry)
+        except Exception as e:
+            print(f"[game names] {getattr(discover, '__name__', 'discoverer')} failed: {e!r}")
+    index.built_at = time.monotonic()
+    return index
+
+
+class GameIndexCache:
+    """
+    Lazily built, thread-safe holder of the game index.
+    """
+
+    def __init__(self, discoverers: Iterable[Discoverer] | None = None):
+        self._discoverers = discoverers
+        self._lock = Lock()
+        self._index: GameIndex | None = None
+
+    def get(self, force: bool = False) -> GameIndex:
+        with self._lock:
+            if self._index is None or force:
+                self._index = build_game_index(self._discoverers)
+            return self._index
+
+    def lookup(self, executable_path: str | Path) -> str | None:
+        """
+        Returns the sanitized game name for an executable, or None if it is not inside any known game folder.
+        On a miss the launchers are re-scanned (at most every GAME_INDEX_REFRESH_SECONDS) to catch new installs.
+        """
+        index = self.get()
+        entry = index.lookup(executable_path)
+        if entry is None and index.built_at is not None \
+                and time.monotonic() - index.built_at >= GAME_INDEX_REFRESH_SECONDS:
+            entry = self.get(force=True).lookup(executable_path)
+        if entry is None:
+            return None
+        return sanitize_game_name(entry.name) or None
+
+    def describe(self) -> str:
+        if self._index is None:
+            return "Game list has not been scanned yet."
+        counts: dict[str, int] = {}
+        for entry in self._index._dirs.values():
+            counts[entry.source] = counts.get(entry.source, 0) + 1
+        if not counts:
+            return "No installed games found (looked for Steam, Epic Games and GOG)."
+        parts = ", ".join(f"{src}: {n}" for src, n in sorted(counts.items()))
+        return f"{len(self._index)} installed games found ({parts})."
+
+
+GAME_INDEX_CACHE = GameIndexCache()
+
+
+# -------------------- default_sounds.py --------------------
+# Built-in notification sounds. The script is a single .py file, so instead of shipping .wav assets the sounds are
+# synthesized here (two short decaying chime notes) and written to a cache file the first time they are needed.
+# This module is pure: no obspython, no winsound.
+
+SOUND_SUCCESS = "success"
+SOUND_FAILURE = "failure"
+
+DEFAULT_SOUND_SAMPLE_RATE = 44100
+DEFAULT_SOUND_REVISION = 1  # bump when the notes below change, so stale cache files are not reused.
+
+# {kind: ((frequency in Hz, duration in seconds), ...)}
+# success: E5 -> A5 (rising), failure: E4 -> A3 (falling, lower).
+DEFAULT_SOUND_NOTES: dict[str, tuple[tuple[float, float], ...]] = {
+    SOUND_SUCCESS: ((659.25, 0.16), (880.00, 0.30)),
+    SOUND_FAILURE: ((329.63, 0.18), (220.00, 0.36)),
+}
+
+
+def synthesize_wav(notes: tuple[tuple[float, float], ...],
+                   sample_rate: int = DEFAULT_SOUND_SAMPLE_RATE,
+                   peak: float = 0.5) -> bytes:
+    """
+    Renders consecutive notes into a mono, 16-bit PCM .wav file (as bytes).
+
+    :param notes: ((frequency in Hz, duration in seconds), ...)
+    :param sample_rate: samples per second.
+    :param peak: loudest sample as a fraction of full scale (0 < peak <= 1).
+    """
+    if not notes:
+        raise ValueError("No notes.")
+    if not 0 < peak <= 1:
+        raise ValueError("peak must be in (0, 1].")
+
+    samples: list[float] = []
+    for freq, duration in notes:
+        count = int(duration * sample_rate)
+        if freq <= 0 or count <= 0:
+            raise ValueError(f"Invalid note: {freq} Hz, {duration} s.")
+        attack = max(1, int(0.005 * sample_rate))  # 5 ms linear fade-in
+        release = max(1, int(0.010 * sample_rate))  # 10 ms linear fade-out (no click at the note's end)
+        decay = 5.0 / duration  # exp(-5) ~ 0.7 % of the start level at the note's end
+        for i in range(count):
+            t = i / sample_rate
+            envelope = math.exp(-decay * t)
+            envelope *= min(1.0, i / attack)
+            envelope *= min(1.0, (count - i) / release)
+            tone = (math.sin(2 * math.pi * freq * t)
+                    + 0.30 * math.sin(2 * math.pi * 2 * freq * t)
+                    + 0.10 * math.sin(2 * math.pi * 3 * freq * t))
+            samples.append(tone * envelope)
+
+    loudest = max(abs(s) for s in samples)
+    scale = (peak * 32767) / loudest if loudest else 0.0
+    pcm = struct.pack(f"<{len(samples)}h", *(int(round(s * scale)) for s in samples))
+
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sample_rate)
+        w.writeframes(pcm)
+    return buffer.getvalue()
+
+
+def default_sound_bytes(kind: str) -> bytes:
+    if kind not in DEFAULT_SOUND_NOTES:
+        raise ValueError(f"Unknown sound kind: {kind}")
+    return synthesize_wav(DEFAULT_SOUND_NOTES[kind])
+
+
+def ensure_default_sound_file(kind: str, cache_dir: Path | str | None = None) -> Path:
+    """
+    Returns the path of the built-in sound file, creating it if it is missing or has a different size.
+    The default cache folder is `<temp dir>/obs_smart_replays_sounds`.
+    """
+    data = default_sound_bytes(kind)
+    folder = Path(cache_dir) if cache_dir is not None else Path(tempfile.gettempdir()) / "obs_smart_replays_sounds"
+    path = folder / f"{kind}_r{DEFAULT_SOUND_REVISION}.wav"
+
+    if path.is_file() and path.stat().st_size == len(data):
+        return path
+
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp_path.write_bytes(data)
+    os.replace(tmp_path, path)  # atomic: the player never sees a half-written file
+    return path
+
+
+def pick_sound_file(custom_path: str | None, kind: str, cache_dir: Path | str | None = None) -> tuple[Path, bool]:
+    """
+    Chooses what to play: the user's file if it is set and exists, otherwise the built-in sound.
+
+    :return: (path, is_default)
+    """
+    custom = (custom_path or "").strip()
+    if custom:
+        candidate = Path(custom)
+        if candidate.is_file():
+            return candidate, False
+    return ensure_default_sound_file(kind, cache_dir), True
 
 
 # -------------------- properties.py --------------------
@@ -503,6 +1135,13 @@ def setup_clip_paths_settings(group_obj):
         val=ClipNamingModes.CURRENT_SCENE.value
     )
 
+    # ----- Hotkeys -----
+    obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_CLIPS_ENABLE_HOTKEYS,
+        description="Enable hotkeys for each naming mode",
+    )
+
     t = obs.obs_properties_add_text(
         props=group_obj,
         name=PN.TXT_CLIPS_HOTKEY_TIP,
@@ -511,7 +1150,40 @@ def setup_clip_paths_settings(group_obj):
     )
     obs.obs_property_text_set_info_type(t, obs.OBS_TEXT_INFO_WARNING)
 
+    # ----- Game names -----
+    obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_CLIPS_DETECT_GAME_NAMES,
+        description="Use game names from Steam / Epic Games / GOG instead of .exe names",
+    )
+    obs.obs_properties_add_text(
+        props=group_obj,
+        name=PN.TXT_CLIPS_GAME_NAMES_DESC,
+        description="Games are recognised by their install folder, so any .exe inside it gets the game's name "
+                    "(e.g. project8.exe -> Deadlock). Your aliases still take priority. "
+                    "Games from other launchers keep their .exe name: add an alias for them.",
+        type=obs.OBS_TEXT_INFO
+    )
+    obs.obs_properties_add_text(
+        props=group_obj,
+        name=PN.TXT_CLIPS_GAME_NAMES_FOUND,
+        description=GAME_INDEX_CACHE.describe(),
+        type=obs.OBS_TEXT_INFO
+    )
+    obs.obs_properties_add_button(
+        group_obj,
+        PN.BTN_CLIPS_RESCAN_GAMES,
+        "Rescan installed games",
+        rescan_games_callback,
+    )
+
     # ----- Clip file name format -----
+    use_template_prop = obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_CLIPS_USE_TEMPLATE,
+        description="Use file name template (off: keep the file name OBS gives to the clip)",
+    )
+
     filename_format_prop = obs.obs_properties_add_text(
         props=group_obj,
         name=PN.PROP_CLIPS_FILENAME_TEMPLATE,
@@ -529,6 +1201,9 @@ def setup_clip_paths_settings(group_obj):
         type=obs.OBS_TEXT_INFO
     )
     obs.obs_property_set_visible(t, False)
+
+    use_template = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_TEMPLATE)
+    obs.obs_property_set_visible(filename_format_prop, use_template)
 
     # ----- Save to folders checkbox -----
     obs.obs_properties_add_bool(
@@ -572,6 +1247,7 @@ def setup_clip_paths_settings(group_obj):
     # ----- Callbacks -----
     obs.obs_property_set_modified_callback(base_path_prop, check_base_path_callback)
     obs.obs_property_set_modified_callback(filename_format_prop, check_filename_template_callback)
+    obs.obs_property_set_modified_callback(use_template_prop, update_template_visibility)
     obs.obs_property_set_modified_callback(create_links_prop, update_links_path_prop_visibility)
     obs.obs_property_set_modified_callback(links_path_prop, check_clips_links_folder_path_callback)
 
@@ -644,6 +1320,14 @@ def setup_video_paths_settings(group_obj):
 
 
 def setup_notifications_settings(group_obj):
+    t = obs.obs_properties_add_text(
+        props=group_obj,
+        name=PN.TXT_NOTIFY_DEFAULT_SOUND_TIP,
+        description="Pick your own .wav file, or leave the path empty to use the built-in sound.",
+        type=obs.OBS_TEXT_INFO
+    )
+    obs.obs_property_text_set_info_type(t, obs.OBS_TEXT_INFO_WARNING)
+
     notification_success_prop = obs.obs_properties_add_bool(
         props=group_obj,
         name=PN.PROP_NOTIFY_CLIPS_ON_SUCCESS,
@@ -671,6 +1355,11 @@ def setup_notifications_settings(group_obj):
         filter=None,
         default_path="C:\\"
     )
+
+    obs.obs_properties_add_button(group_obj, PN.BTN_NOTIFY_TEST_SUCCESS, "Play the success sound",
+                                  play_success_sound_callback)
+    obs.obs_properties_add_button(group_obj, PN.BTN_NOTIFY_TEST_FAILURE, "Play the failure sound",
+                                  play_failure_sound_callback)
 
     obs.obs_property_set_visible(success_path_prop,
                                  obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_NOTIFY_CLIPS_ON_SUCCESS))
@@ -724,8 +1413,50 @@ def setup_popup_notification_settings(group_obj):
         val=PopupPathDisplayModes.JUST_FILE.value
     )
 
+    # ----- Theme -----
+    theme_prop = obs.obs_properties_add_list(
+        props=group_obj,
+        name=PN.PROP_POPUP_THEME,
+        description="Theme",
+        type=obs.OBS_COMBO_TYPE_LIST,
+        format=obs.OBS_COMBO_FORMAT_STRING
+    )
+    for theme_id, (label, _) in POPUP_THEMES.items():
+        obs.obs_property_list_add_string(theme_prop, label, theme_id)
+    obs.obs_property_list_add_string(theme_prop, "Custom colors", CUSTOM_THEME_ID)
+
+    custom_names = []
+    for name, label in ((PN.PROP_POPUP_CUSTOM_BG, "Background"),
+                        (PN.PROP_POPUP_CUSTOM_TEXT, "Message text"),
+                        (PN.PROP_POPUP_CUSTOM_SUCCESS, "Success accent"),
+                        (PN.PROP_POPUP_CUSTOM_FAILURE, "Failure accent")):
+        obs.obs_properties_add_text(group_obj, name, label, obs.OBS_TEXT_DEFAULT)
+        custom_names.append(name)
+    obs.obs_properties_add_text(
+        props=group_obj,
+        name=PN.TXT_POPUP_CUSTOM_HINT,
+        description="Colors are written as #RRGGBB. An invalid value falls back to the default theme's color.",
+        type=obs.OBS_TEXT_INFO
+    )
+
+    is_custom = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_POPUP_THEME) == CUSTOM_THEME_ID
+    for name in custom_names + [PN.TXT_POPUP_CUSTOM_HINT]:
+        obs.obs_property_set_visible(obs.obs_properties_get(group_obj, name), is_custom)
+    obs.obs_property_set_modified_callback(theme_prop, update_popup_theme_visibility)
+
+    obs.obs_properties_add_button(group_obj, PN.BTN_POPUP_PREVIEW_SUCCESS, "Preview: clip saved",
+                                  preview_popup_success_callback)
+    obs.obs_properties_add_button(group_obj, PN.BTN_POPUP_PREVIEW_FAILURE, "Preview: clip not saved",
+                                  preview_popup_failure_callback)
+
 
 def setup_aliases_settings(group_obj):
+    obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_CLIPS_USE_ALIASES,
+        description="Use aliases (off: clips are named after the .exe or the game)",
+    )
+
     obs.obs_properties_add_text(
         props=group_obj,
         name=PN.TXT_ALIASES_DESC,
@@ -971,6 +1702,60 @@ def check_filename_template_callback(p, prop, data):
     return True
 
 
+def update_template_visibility(p, prop, data):
+    """
+    Shows the file name template field only while "Use file name template" is checked.
+    """
+    use_template = obs.obs_data_get_bool(data, PN.PROP_CLIPS_USE_TEMPLATE)
+    obs.obs_property_set_visible(obs.obs_properties_get(p, PN.PROP_CLIPS_FILENAME_TEMPLATE), use_template)
+    if not use_template:
+        obs.obs_property_set_visible(obs.obs_properties_get(p, PN.TXT_CLIPS_FILENAME_TEMPLATE_ERR), False)
+    else:
+        check_filename_template_callback(p, prop, data)
+    return True
+
+
+def rescan_games_callback(p, prop):
+    """
+    Re-reads the installed games from Steam / Epic Games / GOG and shows how many were found.
+    """
+    GAME_INDEX_CACHE.get(force=True)
+    obs.obs_property_set_description(obs.obs_properties_get(p, PN.TXT_CLIPS_GAME_NAMES_FOUND),
+                                     GAME_INDEX_CACHE.describe())
+    return True
+
+
+def play_success_sound_callback(*args):
+    play_notification_sound(True)
+    return False
+
+
+def play_failure_sound_callback(*args):
+    play_notification_sound(False)
+    return False
+
+
+def update_popup_theme_visibility(p, prop, data):
+    """
+    Shows the custom color fields only for the "Custom" popup theme.
+    """
+    is_custom = obs.obs_data_get_string(data, PN.PROP_POPUP_THEME) == CUSTOM_THEME_ID
+    for name in (PN.PROP_POPUP_CUSTOM_BG, PN.PROP_POPUP_CUSTOM_TEXT, PN.PROP_POPUP_CUSTOM_SUCCESS,
+                 PN.PROP_POPUP_CUSTOM_FAILURE, PN.TXT_POPUP_CUSTOM_HINT):
+        obs.obs_property_set_visible(obs.obs_properties_get(p, name), is_custom)
+    return True
+
+
+def preview_popup_success_callback(*args):
+    show_popup("Clip saved", "Clip saved to C:\\Videos\\Some Game\\Some Game_01.01.2025_12-00-00.mp4", True)
+    return False
+
+
+def preview_popup_failure_callback(*args):
+    show_popup("Clip not saved", "More in the logs.", False)
+    return False
+
+
 def update_links_path_prop_visibility(p, prop, data):
     path_prop = obs.obs_properties_get(p, PN.PROP_CLIPS_LINKS_FOLDER_PATH)
     path_warn_prop = obs.obs_properties_get(p, PN.TXT_CLIPS_LINKS_FOLDER_PATH_WARNING)
@@ -1125,12 +1910,14 @@ def get_executable_path(pid: int) -> Path:
 
 def play_sound(path: str | Path):
     """
-    Plays sound using windows engine.
+    Plays a .wav file using windows engine (asynchronously).
+    SND_FILENAME makes sure the string is only ever treated as a file path, SND_NODEFAULT prevents the system
+    "default beep" from playing instead of a missing file.
 
     :param path: path to sound (.wav)
     """
     with suppress(Exception):
-        winsound.PlaySound(str(path), winsound.SND_ASYNC)
+        winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
 
 
 def get_time_since_last_input() -> int:
@@ -1274,13 +2061,54 @@ def restart_replay_buffering():
 
 
 # -------------------- script_helpers.py --------------------
+def get_popup_theme() -> PopupTheme:
+    """
+    Returns the pop-up theme chosen in the script settings.
+    """
+    settings = VARIABLES.script_settings
+    theme_id = obs.obs_data_get_string(settings, PN.PROP_POPUP_THEME) or DEFAULT_THEME_ID
+    return resolve_popup_theme(theme_id,
+                               obs.obs_data_get_string(settings, PN.PROP_POPUP_CUSTOM_BG),
+                               obs.obs_data_get_string(settings, PN.PROP_POPUP_CUSTOM_TEXT),
+                               obs.obs_data_get_string(settings, PN.PROP_POPUP_CUSTOM_SUCCESS),
+                               obs.obs_data_get_string(settings, PN.PROP_POPUP_CUSTOM_FAILURE))
+
+
+def show_popup(title: str, text: str, success: bool):
+    """
+    Shows a pop-up notification in the selected theme.
+    The pop-up is a separate process (this script run as __main__): Tkinter can't live in the OBS process.
+    """
+    python_exe = os.path.join(get_obs_config("Python", "Path64bit", str, ConfigTypes.USER), "pythonw.exe")
+    theme = get_popup_theme()
+    accent = theme.success if success else theme.failure
+    subprocess.Popen([python_exe, __file__, title, text, accent, theme_to_json(theme)])
+
+
+def play_notification_sound(success: bool):
+    """
+    Plays the user's sound for success / failure, or the built-in one if no file is set or the file doesn't exist.
+    """
+    prop = PN.PROP_NOTIFY_CLIPS_ON_SUCCESS_PATH if success else PN.PROP_NOTIFY_CLIPS_ON_FAILURE_PATH
+    custom_path = obs.obs_data_get_string(VARIABLES.script_settings, prop)
+    try:
+        path, is_default = pick_sound_file(custom_path, SOUND_SUCCESS if success else SOUND_FAILURE)
+    except Exception:
+        _print("Couldn't prepare the notification sound.")
+        _print(traceback.format_exc())
+        return
+
+    if is_default and custom_path.strip():
+        _print(f"Sound file {custom_path} doesn't exist. The built-in sound is used.")
+    play_sound(path)
+
+
 def notify(success: bool, clip_path: Path, path_display_mode: PopupPathDisplayModes):
     """
     Plays and shows success / failure notification if it's enabled in notifications settings.
     """
     sound_notifications = obs.obs_data_get_bool(VARIABLES.script_settings, PN.GR_SOUND_NOTIFICATION_SETTINGS)
     popup_notifications = obs.obs_data_get_bool(VARIABLES.script_settings, PN.GR_POPUP_NOTIFICATION_SETTINGS)
-    python_exe = os.path.join(get_obs_config("Python", "Path64bit", str, ConfigTypes.USER), "pythonw.exe")
 
     if path_display_mode == PopupPathDisplayModes.JUST_FILE:
         clip_path = clip_path.name
@@ -1291,18 +2119,16 @@ def notify(success: bool, clip_path: Path, path_display_mode: PopupPathDisplayMo
 
     if success:
         if sound_notifications and obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_NOTIFY_CLIPS_ON_SUCCESS):
-            path = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_NOTIFY_CLIPS_ON_SUCCESS_PATH)
-            play_sound(path)
+            play_notification_sound(True)
 
         if popup_notifications and obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_POPUP_CLIPS_ON_SUCCESS):
-            subprocess.Popen([python_exe, __file__, "Clip saved", f"Clip saved to {clip_path}"])
+            show_popup("Clip saved", f"Clip saved to {clip_path}", True)
     else:
         if sound_notifications and obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_NOTIFY_CLIPS_ON_FAILURE):
-            path = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_NOTIFY_CLIPS_ON_FAILURE_PATH)
-            play_sound(path)
+            play_notification_sound(False)
 
         if popup_notifications and obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_POPUP_CLIPS_ON_FAILURE):
-            subprocess.Popen([python_exe, __file__, "Clip not saved", f"More in the logs.", "#C00000"])
+            show_popup("Clip not saved", "More in the logs.", False)
 
 
 def load_aliases(script_settings_dict: dict):
@@ -1370,18 +2196,53 @@ def gen_clip_base_name(mode: ClipNamingModes | None = None) -> str:
             else:
                 executable_path = get_executable_path(get_active_window_pid())
 
-        _print(f'Searching for {executable_path} in aliases list...')
-        if alias := get_alias(executable_path, VARIABLES.aliases):
-            _print(f'Alias found: {alias}.')
-            return alias
-        else:
-            _print(f"{executable_path} or its parents weren't found in aliases list. "
-                   f"Assigning the name of the executable: {executable_path.stem}")
-            return executable_path.stem
+        use_aliases = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_ALIASES)
+        detect_games = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_DETECT_GAME_NAMES)
+        return resolve_process_clip_name(executable_path,
+                                         VARIABLES.aliases if use_aliases else {},
+                                         GAME_INDEX_CACHE.lookup if detect_games else None)
 
     else:
         _print("Clip filename depends on the name of the current scene name.")
         return get_current_scene_name()
+
+
+def resolve_process_clip_name(executable_path: str | Path,
+                              aliases_dict: dict[Path, str],
+                              game_lookup: Callable[[Path], str | None] | None = None) -> str:
+    """
+    Chooses the clip name for an executable. Priority:
+      1. the user's alias for the executable or one of its parent folders;
+      2. the game name from the installed launchers (only if `game_lookup` is given);
+      3. the executable's file name without extension.
+    A failing `game_lookup` never fails the save: it just falls through to the next rule.
+
+    :param executable_path: path of the executable.
+    :param aliases_dict: aliases to use; pass an empty dict when aliases are switched off.
+    :param game_lookup: function returning a (filename-safe) game name for an executable, or None.
+    """
+    executable_path = Path(executable_path)
+
+    _print(f'Searching for {executable_path} in aliases list...')
+    if alias := get_alias(executable_path, aliases_dict):
+        _print(f'Alias found: {alias}.')
+        return alias
+
+    if game_lookup is not None:
+        try:
+            game_name = game_lookup(executable_path)
+        except Exception:
+            _print("Game name lookup failed:")
+            _print(traceback.format_exc())
+            game_name = None
+        if game_name:
+            _print(f"Game name found: {game_name}.")
+            return game_name
+        _print(f"{executable_path} doesn't belong to any known game.")
+
+    _print(f"{executable_path} or its parents weren't found in aliases list. "
+           f"Assigning the name of the executable: {executable_path.stem}")
+    return executable_path.stem
 
 
 def get_alias(executable_path: str | Path, aliases_dict: dict[Path, str]) -> str | None:
@@ -1455,27 +2316,46 @@ def ensure_unique_filename(file_path: str | Path) -> Path:
 
 # -------------------- save_buffer.py --------------------
 def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
-    old_file_path = get_last_replay_file_name()
+    """
+    Moves / renames the clip OBS has just saved according to the script settings.
+
+    * "Use file name template" off -> the clip keeps the file name OBS gave it.
+    * "Sort clips into folders" off -> the clip is not put into a per-application folder.
+    * If neither applies and the base path is OBS's own recording folder, the clip is left exactly where it is.
+    """
+    old_file_path = Path(get_last_replay_file_name())
     _print(f"Old clip file path: {old_file_path}")
 
-    clip_name = gen_clip_base_name(mode)
-    ext = old_file_path.split(".")[-1]
-    filename_template = obs.obs_data_get_string(VARIABLES.script_settings,
-                                                PN.PROP_CLIPS_FILENAME_TEMPLATE)
-    filename = gen_filename(clip_name, filename_template) + f".{ext}"
+    use_template = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_TEMPLATE)
+    save_to_folder = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_SAVE_TO_FOLDER)
+
+    # The clip name is only needed for the file name template and for the per-application folder.
+    clip_name = gen_clip_base_name(mode) if (use_template or save_to_folder) else ""
+
+    if use_template:
+        filename_template = obs.obs_data_get_string(VARIABLES.script_settings,
+                                                    PN.PROP_CLIPS_FILENAME_TEMPLATE)
+        filename = gen_filename(clip_name, filename_template) + old_file_path.suffix
+    else:
+        filename = old_file_path.name
 
     new_folder = Path(get_base_path(script_settings=VARIABLES.script_settings))
-    if obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_SAVE_TO_FOLDER):
+    if save_to_folder:
         new_folder = new_folder / clip_name
 
-    os.makedirs(str(new_folder), exist_ok=True)
     new_path = new_folder / filename
-    new_path = ensure_unique_filename(new_path)
-    _print(f"New clip file path: {new_path}")
+    if os.path.normcase(os.path.abspath(new_path)) == os.path.normcase(os.path.abspath(old_file_path)):
+        # Without this check ensure_unique_filename() would see the clip itself and rename it to "name (1)".
+        _print("The clip is already at the destination path, it is left as it is.")
+        new_path = old_file_path
+    else:
+        os.makedirs(str(new_folder), exist_ok=True)
+        new_path = ensure_unique_filename(new_path)
+        _print(f"New clip file path: {new_path}")
 
-    os.rename(old_file_path, str(new_path))
-    _print("Clip file successfully moved.")
-    os.utime(new_folder)
+        os.rename(str(old_file_path), str(new_path))
+        _print("Clip file successfully moved.")
+        os.utime(new_folder)
 
     if obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_CREATE_LINKS):
         links_folder = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_CLIPS_LINKS_FOLDER_PATH)
@@ -1489,6 +2369,9 @@ def save_buffer_with_force_mode(mode: ClipNamingModes):
     Can only be called using hotkeys.
     """
     if not obs.obs_frontend_replay_buffer_active():
+        return
+
+    if not obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_ENABLE_HOTKEYS):
         return
 
     if CONSTANTS.CLIPS_FORCE_MODE_LOCK.locked():
@@ -1658,6 +2541,12 @@ def script_defaults(s):
     obs.obs_data_set_default_int(s, PN.PROP_CLIPS_NAMING_MODE, ClipNamingModes.CURRENT_PROCESS.value)
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_FILENAME_TEMPLATE, CONSTANTS.DEFAULT_FILENAME_FORMAT)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_SAVE_TO_FOLDER, True)
+    # The three switches below default to the behaviour of previous versions. Uncheck them to keep OBS's own naming.
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_ENABLE_HOTKEYS, True)
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_TEMPLATE, True)
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_ALIASES, True)
+    # New in 1.1.0: opt-in.
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_GAME_NAMES, False)
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_LINKS_FOLDER_PATH, str(get_base_path() / '_links'))
 
     # obs.obs_data_set_default_int(s, PN.PROP_VIDEOS_NAMING_MODE, VideoNamingModes.MOST_RECORDED_PROCESS.value)
@@ -1669,6 +2558,11 @@ def script_defaults(s):
     obs.obs_data_set_default_bool(s, PN.PROP_POPUP_CLIPS_ON_SUCCESS, False)
     obs.obs_data_set_default_bool(s, PN.PROP_POPUP_CLIPS_ON_FAILURE, False)
     obs.obs_data_set_default_int(s, PN.PROP_POPUP_PATH_DISPLAY_MODE, PopupPathDisplayModes.FULL_PATH.value)
+    obs.obs_data_set_default_string(s, PN.PROP_POPUP_THEME, DEFAULT_THEME_ID)
+    obs.obs_data_set_default_string(s, PN.PROP_POPUP_CUSTOM_BG, DEFAULT_THEME.bg)
+    obs.obs_data_set_default_string(s, PN.PROP_POPUP_CUSTOM_TEXT, DEFAULT_THEME.text)
+    obs.obs_data_set_default_string(s, PN.PROP_POPUP_CUSTOM_SUCCESS, DEFAULT_THEME.success)
+    obs.obs_data_set_default_string(s, PN.PROP_POPUP_CUSTOM_FAILURE, DEFAULT_THEME.failure)
 
     obs.obs_data_set_default_int(s, PN.PROP_RESTART_BUFFER_LOOP, 3600)
     obs.obs_data_set_default_bool(s, PN.PROP_RESTART_BUFFER, True)

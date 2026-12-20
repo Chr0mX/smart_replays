@@ -12,6 +12,8 @@
 #  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 #  GNU Affero General Public License for more details.
 
+from .popup_themes import DEFAULT_THEME, normalize_hex_color, theme_from_json
+
 import tkinter as tk
 from tkinter import font as f
 
@@ -22,7 +24,8 @@ import sys
 # This part of the script uses only when it is run as a main program, not imported by OBS.
 #
 # You can run this script to show notification:
-# python smart_replays.py <Notification Title> <Notification Text> <Notification Color>
+# python smart_replays.py <Notification Title> <Notification Text> <Accent Color> <Theme JSON>
+# The last two arguments are optional (see popup_themes.py for the theme format).
 class ScrollingText:
     def __init__(self,
                  canvas: tk.Canvas,
@@ -32,7 +35,8 @@ class ScrollingText:
                  font,
                  delay: int = 10,
                  speed=1,
-                 on_finish_callback=None):
+                 on_finish_callback=None,
+                 text_color: str = "#ffffff"):
         """
         Scrolling text widget.
 
@@ -44,6 +48,7 @@ class ScrollingText:
         :param delay: Delay between text moves (in ms)
         :param speed: scrolling speed
         :param on_finish_callback: callback function when text animation is finished
+        :param text_color: text color
         """
 
         self.canvas = canvas
@@ -58,7 +63,7 @@ class ScrollingText:
         self.text_width = font.measure(text)
         self.text_height = font.metrics("ascent") + font.metrics("descent")
         self.text_id = self.canvas.create_text(0, round(self.text_height / 2),
-                                               anchor=tk.NW, text=self.text, font=self.font, fill="#ffffff")
+                                               anchor=tk.NW, text=self.text, font=self.font, fill=text_color)
         self.text_curr_pos = start_pos
 
     def update_scroll(self):
@@ -76,11 +81,14 @@ class NotificationWindow:
     def __init__(self,
                  title: str,
                  message: str,
-                 primary_color: str = "#78B900"):
+                 primary_color: str = DEFAULT_THEME.success,
+                 bg_color: str = DEFAULT_THEME.bg,
+                 text_color: str = DEFAULT_THEME.text):
         self.title = title
         self.message = message
         self.primary_color = primary_color
-        self.bg_color = "#000000"
+        self.bg_color = bg_color
+        self.text_color = text_color
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -133,7 +141,8 @@ class NotificationWindow:
                                      font=font,
                                      delay=10,
                                      speed=2,
-                                     on_finish_callback=self.on_text_anim_finished_callback)
+                                     on_finish_callback=self.on_text_anim_finished_callback,
+                                     text_color=self.text_color)
 
 
     def animate_frame(self, frame: tk.Frame, target_w, delay: float = 0.00001, speed: int = 3):
@@ -174,6 +183,7 @@ class NotificationWindow:
 if __name__ == '__main__':
     t = sys.argv[1] if len(sys.argv) > 1 else "Test Title"
     m = sys.argv[2] if len(sys.argv) > 2 else "Test Message"
-    color = sys.argv[3] if len(sys.argv) > 3 else "#76B900"
-    NotificationWindow(t, m, color).show()
+    theme = theme_from_json(sys.argv[4] if len(sys.argv) > 4 else None)
+    color = normalize_hex_color(sys.argv[3] if len(sys.argv) > 3 else None, theme.success)
+    NotificationWindow(t, m, color, theme.bg, theme.text).show()
     sys.exit(0)

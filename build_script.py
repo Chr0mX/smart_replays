@@ -132,10 +132,13 @@ def find_imports(file_name: str) -> tuple[Imports, int]:
     return imports, code_starts_from_line_no
 
 
-FILES_ORDER = ['ui',
+FILES_ORDER = ['popup_themes',  # must be first: the pop-up process (ui) needs it, and it uses nothing else.
+               'ui',
                'globals',
                'exceptions',
                'updates_check',
+               'game_names',
+               'default_sounds',
                'properties',
                'properties_callbacks',
                'tech',

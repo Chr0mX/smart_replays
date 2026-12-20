@@ -16,10 +16,12 @@ from .globals import VARIABLES, CONSTANTS, PN, ClipNamingModes
 
 from .tech import get_active_window_pid, get_executable_path, _print
 from .obs_related import get_current_scene_name
+from .game_names import GAME_INDEX_CACHE
 
 import obspython as obs
 from pathlib import Path
 from datetime import datetime
+from typing import Callable
 import traceback
 
 
@@ -52,18 +54,53 @@ def gen_clip_base_name(mode: ClipNamingModes | None = None) -> str:
             else:
                 executable_path = get_executable_path(get_active_window_pid())
 
-        _print(f'Searching for {executable_path} in aliases list...')
-        if alias := get_alias(executable_path, VARIABLES.aliases):
-            _print(f'Alias found: {alias}.')
-            return alias
-        else:
-            _print(f"{executable_path} or its parents weren't found in aliases list. "
-                   f"Assigning the name of the executable: {executable_path.stem}")
-            return executable_path.stem
+        use_aliases = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_ALIASES)
+        detect_games = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_DETECT_GAME_NAMES)
+        return resolve_process_clip_name(executable_path,
+                                         VARIABLES.aliases if use_aliases else {},
+                                         GAME_INDEX_CACHE.lookup if detect_games else None)
 
     else:
         _print("Clip filename depends on the name of the current scene name.")
         return get_current_scene_name()
+
+
+def resolve_process_clip_name(executable_path: str | Path,
+                              aliases_dict: dict[Path, str],
+                              game_lookup: Callable[[Path], str | None] | None = None) -> str:
+    """
+    Chooses the clip name for an executable. Priority:
+      1. the user's alias for the executable or one of its parent folders;
+      2. the game name from the installed launchers (only if `game_lookup` is given);
+      3. the executable's file name without extension.
+    A failing `game_lookup` never fails the save: it just falls through to the next rule.
+
+    :param executable_path: path of the executable.
+    :param aliases_dict: aliases to use; pass an empty dict when aliases are switched off.
+    :param game_lookup: function returning a (filename-safe) game name for an executable, or None.
+    """
+    executable_path = Path(executable_path)
+
+    _print(f'Searching for {executable_path} in aliases list...')
+    if alias := get_alias(executable_path, aliases_dict):
+        _print(f'Alias found: {alias}.')
+        return alias
+
+    if game_lookup is not None:
+        try:
+            game_name = game_lookup(executable_path)
+        except Exception:
+            _print("Game name lookup failed:")
+            _print(traceback.format_exc())
+            game_name = None
+        if game_name:
+            _print(f"Game name found: {game_name}.")
+            return game_name
+        _print(f"{executable_path} doesn't belong to any known game.")
+
+    _print(f"{executable_path} or its parents weren't found in aliases list. "
+           f"Assigning the name of the executable: {executable_path.stem}")
+    return executable_path.stem
 
 
 def get_alias(executable_path: str | Path, aliases_dict: dict[Path, str]) -> str | None:

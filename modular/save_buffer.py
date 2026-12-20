@@ -23,27 +23,46 @@ import os
 
 
 def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
-    old_file_path = get_last_replay_file_name()
+    """
+    Moves / renames the clip OBS has just saved according to the script settings.
+
+    * "Use file name template" off -> the clip keeps the file name OBS gave it.
+    * "Sort clips into folders" off -> the clip is not put into a per-application folder.
+    * If neither applies and the base path is OBS's own recording folder, the clip is left exactly where it is.
+    """
+    old_file_path = Path(get_last_replay_file_name())
     _print(f"Old clip file path: {old_file_path}")
 
-    clip_name = gen_clip_base_name(mode)
-    ext = old_file_path.split(".")[-1]
-    filename_template = obs.obs_data_get_string(VARIABLES.script_settings,
-                                                PN.PROP_CLIPS_FILENAME_TEMPLATE)
-    filename = gen_filename(clip_name, filename_template) + f".{ext}"
+    use_template = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_TEMPLATE)
+    save_to_folder = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_SAVE_TO_FOLDER)
+
+    # The clip name is only needed for the file name template and for the per-application folder.
+    clip_name = gen_clip_base_name(mode) if (use_template or save_to_folder) else ""
+
+    if use_template:
+        filename_template = obs.obs_data_get_string(VARIABLES.script_settings,
+                                                    PN.PROP_CLIPS_FILENAME_TEMPLATE)
+        filename = gen_filename(clip_name, filename_template) + old_file_path.suffix
+    else:
+        filename = old_file_path.name
 
     new_folder = Path(get_base_path(script_settings=VARIABLES.script_settings))
-    if obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_SAVE_TO_FOLDER):
+    if save_to_folder:
         new_folder = new_folder / clip_name
 
-    os.makedirs(str(new_folder), exist_ok=True)
     new_path = new_folder / filename
-    new_path = ensure_unique_filename(new_path)
-    _print(f"New clip file path: {new_path}")
+    if os.path.normcase(os.path.abspath(new_path)) == os.path.normcase(os.path.abspath(old_file_path)):
+        # Without this check ensure_unique_filename() would see the clip itself and rename it to "name (1)".
+        _print("The clip is already at the destination path, it is left as it is.")
+        new_path = old_file_path
+    else:
+        os.makedirs(str(new_folder), exist_ok=True)
+        new_path = ensure_unique_filename(new_path)
+        _print(f"New clip file path: {new_path}")
 
-    os.rename(old_file_path, str(new_path))
-    _print("Clip file successfully moved.")
-    os.utime(new_folder)
+        os.rename(str(old_file_path), str(new_path))
+        _print("Clip file successfully moved.")
+        os.utime(new_folder)
 
     if obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_CREATE_LINKS):
         links_folder = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_CLIPS_LINKS_FOLDER_PATH)
@@ -57,6 +76,9 @@ def save_buffer_with_force_mode(mode: ClipNamingModes):
     Can only be called using hotkeys.
     """
     if not obs.obs_frontend_replay_buffer_active():
+        return
+
+    if not obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_ENABLE_HOTKEYS):
         return
 
     if CONSTANTS.CLIPS_FORCE_MODE_LOCK.locked():

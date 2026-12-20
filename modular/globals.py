@@ -25,7 +25,7 @@ user32 = ctypes.windll.user32
 
 
 class CONSTANTS:
-    VERSION = "1.0.8.2"
+    VERSION = "1.1.0"
     OBS_VERSION_STRING = obs.obs_get_version_string()
     OBS_VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)')
     OBS_VERSION = [int(i) for i in OBS_VERSION_RE.match(OBS_VERSION_STRING).groups()]
@@ -89,7 +89,9 @@ class PropertiesNames:
     PROP_CLIPS_BASE_PATH = "clips_base_path"
     TXT_CLIPS_BASE_PATH_WARNING = "clips_base_path_warning"
     PROP_CLIPS_NAMING_MODE = "clips_naming_mode"
+    PROP_CLIPS_ENABLE_HOTKEYS = "clips_enable_hotkeys"
     TXT_CLIPS_HOTKEY_TIP = "clips_hotkey_tip"
+    PROP_CLIPS_USE_TEMPLATE = "clips_use_filename_template"
     PROP_CLIPS_FILENAME_TEMPLATE = "clips_filename_template"
     TXT_CLIPS_FILENAME_TEMPLATE_ERR = "clips_filename_template_err"
     PROP_CLIPS_SAVE_TO_FOLDER = "clips_save_to_folder"
@@ -97,6 +99,11 @@ class PropertiesNames:
     PROP_CLIPS_CREATE_LINKS = "clips_create_links"
     PROP_CLIPS_LINKS_FOLDER_PATH = "clips_links_folder_path"
     TXT_CLIPS_LINKS_FOLDER_PATH_WARNING = "clips_links_folder_path_warning"
+    PROP_CLIPS_USE_ALIASES = "clips_use_aliases"
+    PROP_CLIPS_DETECT_GAME_NAMES = "clips_detect_game_names"
+    TXT_CLIPS_GAME_NAMES_DESC = "clips_game_names_desc"
+    TXT_CLIPS_GAME_NAMES_FOUND = "clips_game_names_found"
+    BTN_CLIPS_RESCAN_GAMES = "clips_rescan_games_btn"
 
     # Videos path settings
     PROP_VIDEOS_NAMING_MODE = "videos_naming_mode"
@@ -111,6 +118,9 @@ class PropertiesNames:
     PROP_NOTIFY_CLIPS_ON_SUCCESS_PATH = "notify_clips_on_success_path"
     PROP_NOTIFY_CLIPS_ON_FAILURE = "notify_clips_on_failure"
     PROP_NOTIFY_CLIPS_ON_FAILURE_PATH = "notify_clips_on_failure_path"
+    TXT_NOTIFY_DEFAULT_SOUND_TIP = "notify_default_sound_tip"
+    BTN_NOTIFY_TEST_SUCCESS = "notify_test_success_btn"
+    BTN_NOTIFY_TEST_FAILURE = "notify_test_failure_btn"
     PROP_NOTIFY_VIDEOS_ON_SUCCESS = "notify_videos_on_success"
     PROP_NOTIFY_VIDEOS_ON_SUCCESS_PATH = "notify_videos_on_success_path"
     PROP_NOTIFY_VIDEOS_ON_FAILURE = "notify_videos_on_failure"
@@ -122,6 +132,14 @@ class PropertiesNames:
     PROP_POPUP_VIDEOS_ON_SUCCESS = "popup_videos_on_success"
     PROP_POPUP_VIDEOS_ON_FAILURE = "popup_videos_on_failure"
     PROP_POPUP_PATH_DISPLAY_MODE = "prop_popup_path_display_mode"
+    PROP_POPUP_THEME = "popup_theme"
+    PROP_POPUP_CUSTOM_BG = "popup_custom_bg"
+    PROP_POPUP_CUSTOM_TEXT = "popup_custom_text"
+    PROP_POPUP_CUSTOM_SUCCESS = "popup_custom_success"
+    PROP_POPUP_CUSTOM_FAILURE = "popup_custom_failure"
+    TXT_POPUP_CUSTOM_HINT = "popup_custom_hint"
+    BTN_POPUP_PREVIEW_SUCCESS = "popup_preview_success_btn"
+    BTN_POPUP_PREVIEW_FAILURE = "popup_preview_failure_btn"
 
     # Aliases settings
     PROP_ALIASES_LIST = "aliases_list"

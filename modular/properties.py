@@ -13,7 +13,16 @@
 #  GNU Affero General Public License for more details.
 
 from .globals import VARIABLES, PN, ClipNamingModes, VideoNamingModes, PopupPathDisplayModes
+from .popup_themes import POPUP_THEMES, CUSTOM_THEME_ID
+from .game_names import GAME_INDEX_CACHE
 from .properties_callbacks import (open_github_callback,
+                                   update_template_visibility,
+                                   rescan_games_callback,
+                                   play_success_sound_callback,
+                                   play_failure_sound_callback,
+                                   update_popup_theme_visibility,
+                                   preview_popup_success_callback,
+                                   preview_popup_failure_callback,
                                    update_notifications_menu_callback,
                                    import_aliases_from_json_callback,
                                    export_aliases_to_json_callback,
@@ -141,6 +150,13 @@ def setup_clip_paths_settings(group_obj):
         val=ClipNamingModes.CURRENT_SCENE.value
     )
 
+    # ----- Hotkeys -----
+    obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_CLIPS_ENABLE_HOTKEYS,
+        description="Enable hotkeys for each naming mode",
+    )
+
     t = obs.obs_properties_add_text(
         props=group_obj,
         name=PN.TXT_CLIPS_HOTKEY_TIP,
@@ -149,7 +165,40 @@ def setup_clip_paths_settings(group_obj):
     )
     obs.obs_property_text_set_info_type(t, obs.OBS_TEXT_INFO_WARNING)
 
+    # ----- Game names -----
+    obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_CLIPS_DETECT_GAME_NAMES,
+        description="Use game names from Steam / Epic Games / GOG instead of .exe names",
+    )
+    obs.obs_properties_add_text(
+        props=group_obj,
+        name=PN.TXT_CLIPS_GAME_NAMES_DESC,
+        description="Games are recognised by their install folder, so any .exe inside it gets the game's name "
+                    "(e.g. project8.exe -> Deadlock). Your aliases still take priority. "
+                    "Games from other launchers keep their .exe name: add an alias for them.",
+        type=obs.OBS_TEXT_INFO
+    )
+    obs.obs_properties_add_text(
+        props=group_obj,
+        name=PN.TXT_CLIPS_GAME_NAMES_FOUND,
+        description=GAME_INDEX_CACHE.describe(),
+        type=obs.OBS_TEXT_INFO
+    )
+    obs.obs_properties_add_button(
+        group_obj,
+        PN.BTN_CLIPS_RESCAN_GAMES,
+        "Rescan installed games",
+        rescan_games_callback,
+    )
+
     # ----- Clip file name format -----
+    use_template_prop = obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_CLIPS_USE_TEMPLATE,
+        description="Use file name template (off: keep the file name OBS gives to the clip)",
+    )
+
     filename_format_prop = obs.obs_properties_add_text(
         props=group_obj,
         name=PN.PROP_CLIPS_FILENAME_TEMPLATE,
@@ -167,6 +216,9 @@ def setup_clip_paths_settings(group_obj):
         type=obs.OBS_TEXT_INFO
     )
     obs.obs_property_set_visible(t, False)
+
+    use_template = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_TEMPLATE)
+    obs.obs_property_set_visible(filename_format_prop, use_template)
 
     # ----- Save to folders checkbox -----
     obs.obs_properties_add_bool(
@@ -210,6 +262,7 @@ def setup_clip_paths_settings(group_obj):
     # ----- Callbacks -----
     obs.obs_property_set_modified_callback(base_path_prop, check_base_path_callback)
     obs.obs_property_set_modified_callback(filename_format_prop, check_filename_template_callback)
+    obs.obs_property_set_modified_callback(use_template_prop, update_template_visibility)
     obs.obs_property_set_modified_callback(create_links_prop, update_links_path_prop_visibility)
     obs.obs_property_set_modified_callback(links_path_prop, check_clips_links_folder_path_callback)
 
@@ -282,6 +335,14 @@ def setup_video_paths_settings(group_obj):
 
 
 def setup_notifications_settings(group_obj):
+    t = obs.obs_properties_add_text(
+        props=group_obj,
+        name=PN.TXT_NOTIFY_DEFAULT_SOUND_TIP,
+        description="Pick your own .wav file, or leave the path empty to use the built-in sound.",
+        type=obs.OBS_TEXT_INFO
+    )
+    obs.obs_property_text_set_info_type(t, obs.OBS_TEXT_INFO_WARNING)
+
     notification_success_prop = obs.obs_properties_add_bool(
         props=group_obj,
         name=PN.PROP_NOTIFY_CLIPS_ON_SUCCESS,
@@ -309,6 +370,11 @@ def setup_notifications_settings(group_obj):
         filter=None,
         default_path="C:\\"
     )
+
+    obs.obs_properties_add_button(group_obj, PN.BTN_NOTIFY_TEST_SUCCESS, "Play the success sound",
+                                  play_success_sound_callback)
+    obs.obs_properties_add_button(group_obj, PN.BTN_NOTIFY_TEST_FAILURE, "Play the failure sound",
+                                  play_failure_sound_callback)
 
     obs.obs_property_set_visible(success_path_prop,
                                  obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_NOTIFY_CLIPS_ON_SUCCESS))
@@ -362,8 +428,50 @@ def setup_popup_notification_settings(group_obj):
         val=PopupPathDisplayModes.JUST_FILE.value
     )
 
+    # ----- Theme -----
+    theme_prop = obs.obs_properties_add_list(
+        props=group_obj,
+        name=PN.PROP_POPUP_THEME,
+        description="Theme",
+        type=obs.OBS_COMBO_TYPE_LIST,
+        format=obs.OBS_COMBO_FORMAT_STRING
+    )
+    for theme_id, (label, _) in POPUP_THEMES.items():
+        obs.obs_property_list_add_string(theme_prop, label, theme_id)
+    obs.obs_property_list_add_string(theme_prop, "Custom colors", CUSTOM_THEME_ID)
+
+    custom_names = []
+    for name, label in ((PN.PROP_POPUP_CUSTOM_BG, "Background"),
+                        (PN.PROP_POPUP_CUSTOM_TEXT, "Message text"),
+                        (PN.PROP_POPUP_CUSTOM_SUCCESS, "Success accent"),
+                        (PN.PROP_POPUP_CUSTOM_FAILURE, "Failure accent")):
+        obs.obs_properties_add_text(group_obj, name, label, obs.OBS_TEXT_DEFAULT)
+        custom_names.append(name)
+    obs.obs_properties_add_text(
+        props=group_obj,
+        name=PN.TXT_POPUP_CUSTOM_HINT,
+        description="Colors are written as #RRGGBB. An invalid value falls back to the default theme's color.",
+        type=obs.OBS_TEXT_INFO
+    )
+
+    is_custom = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_POPUP_THEME) == CUSTOM_THEME_ID
+    for name in custom_names + [PN.TXT_POPUP_CUSTOM_HINT]:
+        obs.obs_property_set_visible(obs.obs_properties_get(group_obj, name), is_custom)
+    obs.obs_property_set_modified_callback(theme_prop, update_popup_theme_visibility)
+
+    obs.obs_properties_add_button(group_obj, PN.BTN_POPUP_PREVIEW_SUCCESS, "Preview: clip saved",
+                                  preview_popup_success_callback)
+    obs.obs_properties_add_button(group_obj, PN.BTN_POPUP_PREVIEW_FAILURE, "Preview: clip not saved",
+                                  preview_popup_failure_callback)
+
 
 def setup_aliases_settings(group_obj):
+    obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_CLIPS_USE_ALIASES,
+        description="Use aliases (off: clips are named after the .exe or the game)",
+    )
+
     obs.obs_properties_add_text(
         props=group_obj,
         name=PN.TXT_ALIASES_DESC,

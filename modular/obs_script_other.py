@@ -13,6 +13,7 @@
 #  GNU Affero General Public License for more details.
 
 from .globals import VARIABLES, CONSTANTS, ClipNamingModes, VideoNamingModes, PopupPathDisplayModes, PN
+from .popup_themes import DEFAULT_THEME, DEFAULT_THEME_ID
 
 from .tech import _print
 from .obs_related import get_base_path
@@ -37,6 +38,12 @@ def script_defaults(s):
     obs.obs_data_set_default_int(s, PN.PROP_CLIPS_NAMING_MODE, ClipNamingModes.CURRENT_PROCESS.value)
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_FILENAME_TEMPLATE, CONSTANTS.DEFAULT_FILENAME_FORMAT)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_SAVE_TO_FOLDER, True)
+    # The three switches below default to the behaviour of previous versions. Uncheck them to keep OBS's own naming.
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_ENABLE_HOTKEYS, True)
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_TEMPLATE, True)
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_ALIASES, True)
+    # New in 1.1.0: opt-in.
+    obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_GAME_NAMES, False)
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_LINKS_FOLDER_PATH, str(get_base_path() / '_links'))
 
     # obs.obs_data_set_default_int(s, PN.PROP_VIDEOS_NAMING_MODE, VideoNamingModes.MOST_RECORDED_PROCESS.value)
@@ -48,6 +55,11 @@ def script_defaults(s):
     obs.obs_data_set_default_bool(s, PN.PROP_POPUP_CLIPS_ON_SUCCESS, False)
     obs.obs_data_set_default_bool(s, PN.PROP_POPUP_CLIPS_ON_FAILURE, False)
     obs.obs_data_set_default_int(s, PN.PROP_POPUP_PATH_DISPLAY_MODE, PopupPathDisplayModes.FULL_PATH.value)
+    obs.obs_data_set_default_string(s, PN.PROP_POPUP_THEME, DEFAULT_THEME_ID)
+    obs.obs_data_set_default_string(s, PN.PROP_POPUP_CUSTOM_BG, DEFAULT_THEME.bg)
+    obs.obs_data_set_default_string(s, PN.PROP_POPUP_CUSTOM_TEXT, DEFAULT_THEME.text)
+    obs.obs_data_set_default_string(s, PN.PROP_POPUP_CUSTOM_SUCCESS, DEFAULT_THEME.success)
+    obs.obs_data_set_default_string(s, PN.PROP_POPUP_CUSTOM_FAILURE, DEFAULT_THEME.failure)
 
     obs.obs_data_set_default_int(s, PN.PROP_RESTART_BUFFER_LOOP, 3600)
     obs.obs_data_set_default_bool(s, PN.PROP_RESTART_BUFFER, True)
