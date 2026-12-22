@@ -12,12 +12,14 @@
 #  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 #  GNU Affero General Public License for more details.
 
-from .globals import VARIABLES, PN, ClipNamingModes, VideoNamingModes, PopupPathDisplayModes
+from .globals import (VARIABLES, PN, ClipNamingModes, VideoNamingModes, PopupPathDisplayModes, LastClipActions,
+                      CleanupModes)
 from .popup_themes import POPUP_THEMES, CUSTOM_THEME_ID
 from .game_names import GAME_INDEX_CACHE
 from .properties_callbacks import (open_github_callback,
                                    update_template_visibility,
                                    rescan_games_callback,
+                                   run_cleanup_now_callback,
                                    play_success_sound_callback,
                                    play_failure_sound_callback,
                                    update_popup_theme_visibility,
@@ -506,7 +508,9 @@ def setup_aliases_settings(group_obj):
         description="Executable (.exe) files often have names that don't match the actual game title "
                     "(e.g., the game is called Deadlock, but the .exe file is named project8.exe)."
                     "You can create an alias for the executable file or folder. "
-                    "Smart Replays will use this alias for renaming, rather than the .exe file name.",
+                    "Smart Replays will use this alias for renaming, rather than the .exe file name. "
+                    "A line starting with title: matches the window title instead, e.g. "
+                    "title: Minecraft > Minecraft (for programs like javaw.exe).",
         type=obs.OBS_TEXT_INFO
     )
 
@@ -536,7 +540,8 @@ def setup_aliases_settings(group_obj):
         description="""
     <div style="font-size: 14px">
     <span style="color: red">Invalid format.<br></span>
-    <span style="color: orange">Required format: DISK:\\path\\to\\folder\\or\\executable > ClipName<br></span>
+    <span style="color: orange">Required format: DISK:\\path\\to\\folder\\or\\executable > ClipName<br>
+    or: title: part of the window title > ClipName<br></span>
     <span style="color: lightgreen">Example: C:\\Program Files\\Minecraft > Minecraft</span>
     </div>""",
         type=obs.OBS_TEXT_INFO
@@ -600,7 +605,62 @@ def setup_aliases_settings(group_obj):
     obs.obs_property_set_modified_callback(aliases_list, update_aliases_callback)
 
 
+def setup_cleanup_settings(group_obj):
+    obs.obs_properties_add_text(
+        props=group_obj,
+        name=PN.TXT_CLEANUP_DESC,
+        description="Deletes old clips saved by this script (only those: a clip is remembered from the moment "
+                    "it is saved while this group is checked). Runs in the background, at most once an hour. "
+                    "Start with Dry run: it only writes into the Script Log what would be deleted.",
+        type=obs.OBS_TEXT_INFO
+    )
+    add_tip(obs.obs_properties_add_int(
+        props=group_obj,
+        name=PN.PROP_CLEANUP_MAX_AGE_DAYS,
+        description="Delete clips older than (days)",
+        min=0, max=3650, step=1
+    ), "0 = don't delete by age.")
+    add_tip(obs.obs_properties_add_int(
+        props=group_obj,
+        name=PN.PROP_CLEANUP_MAX_SIZE_GB,
+        description="Keep at most (GB)",
+        min=0, max=100000, step=1
+    ), "0 = no size limit. The oldest clips are deleted first. Clips saved in the last hour are never deleted.")
+
+    mode_prop = obs.obs_properties_add_list(
+        props=group_obj,
+        name=PN.PROP_CLEANUP_MODE,
+        description="Action",
+        type=obs.OBS_COMBO_TYPE_LIST,
+        format=obs.OBS_COMBO_FORMAT_INT
+    )
+    obs.obs_property_list_add_int(mode_prop, "Dry run (log only)", CleanupModes.DRY_RUN.value)
+    obs.obs_property_list_add_int(mode_prop, "Delete permanently", CleanupModes.DELETE.value)
+
+    obs.obs_properties_add_button(group_obj, PN.BTN_CLEANUP_RUN_NOW, "Run cleanup now", run_cleanup_now_callback)
+
+
 def setup_other_settings(group_obj):
+    # ----- Last clip hotkey -----
+    add_tip(obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_LASTCLIP_ENABLE,
+        description="Enable the last clip hotkey",
+    ), "Set the hotkey in File -> Settings -> Hotkeys: \"[Smart Replays] Copy / open the last clip\".")
+    last_clip_action = obs.obs_properties_add_list(
+        props=group_obj,
+        name=PN.PROP_LASTCLIP_ACTION,
+        description="Last clip action",
+        type=obs.OBS_COMBO_TYPE_LIST,
+        format=obs.OBS_COMBO_FORMAT_INT
+    )
+    add_tip(last_clip_action, "Showing or opening is skipped while a fullscreen window is active: "
+                              "it would minimize the game. Copying to the clipboard has no such limit.")
+    obs.obs_property_list_add_int(last_clip_action, "Copy the file to the clipboard", LastClipActions.COPY_TO_CLIPBOARD.value)
+    obs.obs_property_list_add_int(last_clip_action, "Show it in Explorer", LastClipActions.REVEAL_IN_EXPLORER.value)
+    obs.obs_property_list_add_int(last_clip_action, "Open it in the default player", LastClipActions.OPEN_FILE.value)
+
+
     obs.obs_properties_add_text(
         props=group_obj,
         name=PN.TXT_RESTART_BUFFER_LOOP,
@@ -647,6 +707,7 @@ def script_properties():
     notification_gr = obs.obs_properties_create()
     popup_gr = obs.obs_properties_create()
     aliases_gr = obs.obs_properties_create()
+    cleanup_gr = obs.obs_properties_create()
     other_gr = obs.obs_properties_create()
 
     obs.obs_properties_add_group(p, PN.GR_CLIPS_PATH_SETTINGS, "Clip path settings", obs.OBS_GROUP_NORMAL, clip_path_gr)
@@ -654,6 +715,7 @@ def script_properties():
     obs.obs_properties_add_group(p, PN.GR_SOUND_NOTIFICATION_SETTINGS, "Sound notifications", obs.OBS_GROUP_CHECKABLE, notification_gr)
     obs.obs_properties_add_group(p, PN.GR_POPUP_NOTIFICATION_SETTINGS, "Popup notifications", obs.OBS_GROUP_CHECKABLE, popup_gr)
     obs.obs_properties_add_group(p, PN.GR_ALIASES_SETTINGS, "Aliases", obs.OBS_GROUP_NORMAL, aliases_gr)
+    obs.obs_properties_add_group(p, PN.GR_CLEANUP_SETTINGS, "Clip cleanup", obs.OBS_GROUP_CHECKABLE, cleanup_gr)
     obs.obs_properties_add_group(p, PN.GR_OTHER_SETTINGS, "Other", obs.OBS_GROUP_NORMAL, other_gr)
 
     # ------ Setup properties ------
@@ -662,6 +724,7 @@ def script_properties():
     setup_notifications_settings(notification_gr)
     setup_popup_notification_settings(popup_gr)
     setup_aliases_settings(aliases_gr)
+    setup_cleanup_settings(cleanup_gr)
     setup_other_settings(other_gr)
 
     return p

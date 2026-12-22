@@ -14,37 +14,41 @@
 
 import json
 import re
+import ctypes
 import tkinter as tk
 import time
 import sys
-import ctypes
-import traceback
+import struct
 import os
+import stat
+import tempfile
+import traceback
 import io
 import math
-import struct
-import tempfile
 import wave
 import webbrowser
 import winsound
 import subprocess
 from dataclasses import dataclass
+from dataclasses import field
+from ctypes import wintypes
 from tkinter import font as f
-from enum import Enum
-from threading import Lock
-from threading import Thread
+from typing import Iterable
+from typing import Sequence
+from typing import Callable
+from typing import Any
+from typing import Iterator
 from pathlib import Path
 from pathlib import PureWindowsPath
+from threading import Lock
+from threading import Thread
+from enum import Enum
 from collections import deque
 from collections import defaultdict
 from urllib.request import urlopen
-from typing import Any
-from typing import Callable
-from typing import Iterable
-from typing import Iterator
 from datetime import datetime
-from ctypes import wintypes
 from contextlib import suppress
+from types import SimpleNamespace
 
 if __name__ != '__main__':
     import obspython as obs
@@ -143,12 +147,83 @@ def theme_from_json(text: str | None) -> PopupTheme:
     )
 
 
+# -------------------- popup_layout.py --------------------
+
+# Pure geometry / font helpers of the pop-up window (no tkinter, no relative imports; placed before `ui` in the
+# one-file script because the pop-up process needs it before anything else is defined).
+
+def compute_popup_geometry(mon_left: int, mon_top: int, mon_width: int, mon_height: int) -> tuple[int, int, int, int]:
+    """
+    Pop-up size and position on a monitor: (width, height, x, y). The pop-up is attached to the right edge of the
+    monitor, a tenth of its height from the top. Same proportions the pop-up always had.
+    """
+    width = round(mon_width / 6.4)
+    height = round(mon_height / 12)
+    return width, height, mon_left + mon_width - width, mon_top + round(mon_height / 10)
+
+
+def font_pixels(size_in_points: int) -> int:
+    """
+    Tk font size in PIXELS (a negative number) equal to `size_in_points` at 96 DPI. Positive Tk sizes are points,
+    which grow with the system DPI scaling while the window size does not.
+    """
+    return -max(1, round(size_in_points * 4 / 3))
+
+
 # -------------------- ui.py --------------------
 # This part of the script uses only when it is run as a main program, not imported by OBS.
 #
 # You can run this script to show notification:
 # python smart_replays.py <Notification Title> <Notification Text> <Accent Color> <Theme JSON>
 # The last two arguments are optional (see popup_themes.py for the theme format).
+class PopupMonitorInfo(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD)]
+
+
+def enable_dpi_awareness():
+    """
+    Makes this pop-up process DPI-aware, so the window isn't bitmap-stretched (blurry) at a display scale above 100 %
+    and the screen size Tk reports is in real pixels. Must be called before the first Tk window is created.
+    """
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # per-monitor
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def get_foreground_monitor_rect() -> tuple[int, int, int, int] | None:
+    """
+    (left, top, width, height) of the monitor that shows the foreground window (the game), or None.
+    """
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = wintypes.HANDLE
+        user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PopupMonitorInfo)]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        info = PopupMonitorInfo()
+        info.cbSize = ctypes.sizeof(PopupMonitorInfo)
+        if not user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(info)):  # 2: nearest monitor
+            return None
+        r = info.rcMonitor
+        if r.right - r.left <= 0 or r.bottom - r.top <= 0:
+            return None
+        return r.left, r.top, r.right - r.left, r.bottom - r.top
+    except Exception:
+        return None
+
+
 class ScrollingText:
     def __init__(self,
                  canvas: tk.Canvas,
@@ -206,7 +281,8 @@ class NotificationWindow:
                  message: str,
                  primary_color: str = DEFAULT_THEME.success,
                  bg_color: str = DEFAULT_THEME.bg,
-                 text_color: str = DEFAULT_THEME.text):
+                 text_color: str = DEFAULT_THEME.text,
+                 monitor_rect: tuple[int, int, int, int] | None = None):
         self.title = title
         self.message = message
         self.primary_color = primary_color
@@ -219,9 +295,14 @@ class NotificationWindow:
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True, "-alpha", 0.99, "-transparentcolor", "#000001")
 
-        self.scr_w, self.scr_h = self.window.winfo_screenwidth(), self.window.winfo_screenheight()
-        self.wnd_w, self.wnd_h = round(self.scr_w / 6.4), round(self.scr_h / 12)
-        self.wnd_x, self.wnd_y = self.scr_w - self.wnd_w, round(self.scr_h / 10)
+        self.make_non_activating()
+
+        # The pop-up appears on the monitor of the active window (the game), or on the primary one.
+        mon_left, mon_top, self.scr_w, self.scr_h = monitor_rect or (0, 0,
+                                                                     self.window.winfo_screenwidth(),
+                                                                     self.window.winfo_screenheight())
+        self.wnd_w, self.wnd_h, self.wnd_x, self.wnd_y = compute_popup_geometry(mon_left, mon_top,
+                                                                                self.scr_w, self.scr_h)
         self.title_font_size = round(self.wnd_h / 5)
         self.message_font_size = round(self.wnd_h / 8)
         self.second_frame_padding_x = round(self.wnd_w / 40)
@@ -246,7 +327,7 @@ class NotificationWindow:
 
         self.title_label = tk.Label(self.content_frame,
                                     text=self.title,
-                                    font=("Bahnschrift", self.title_font_size, "bold"),
+                                    font=("Bahnschrift", font_pixels(self.title_font_size), "bold"),
                                     bg=self.bg_color,
                                     fg=self.primary_color)
         self.title_label.pack(anchor=tk.W)
@@ -256,7 +337,7 @@ class NotificationWindow:
         self.canvas.pack()
         self.canvas.update()
 
-        font = f.Font(family="Cascadia Mono", size=self.message_font_size)
+        font = f.Font(family="Cascadia Mono", size=font_pixels(self.message_font_size))
         self.message = ScrollingText(canvas=self.canvas,
                                      text=message,
                                      visible_area_width=self.wnd_w - self.second_frame_padding_x,
@@ -267,6 +348,32 @@ class NotificationWindow:
                                      on_finish_callback=self.on_text_anim_finished_callback,
                                      text_color=self.text_color)
 
+
+    def make_non_activating(self):
+        """
+        Makes the pop-up click-through and never activated, so showing it can't take the focus from a game
+        (which would minimize an exclusive-fullscreen one). Purely cosmetic if it fails.
+        """
+        try:
+            user32 = ctypes.windll.user32
+            user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            user32.GetAncestor.restype = wintypes.HWND
+            user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+            user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+            user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_int, ctypes.c_int, wintypes.UINT]
+            user32.SetWindowPos.restype = wintypes.BOOL
+
+            hwnd = user32.GetAncestor(self.window.winfo_id(), 2)  # GA_ROOT: the top-level window Tk wraps it in
+            ex_style = user32.GetWindowLongPtrW(hwnd, -20)  # GWL_EXSTYLE
+            # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED
+            user32.SetWindowLongPtrW(hwnd, -20, ex_style | 0x08000000 | 0x80 | 0x20 | 0x80000)
+            # SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED: apply the new style
+            user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x1 | 0x2 | 0x4 | 0x10 | 0x20)
+        except Exception:
+            pass
 
     def animate_frame(self, frame: tk.Frame, target_w, delay: float = 0.00001, speed: int = 3):
         init_w, init_h = frame.winfo_width(), self.wnd_h
@@ -308,8 +415,282 @@ if __name__ == '__main__':
     m = sys.argv[2] if len(sys.argv) > 2 else "Test Message"
     theme = theme_from_json(sys.argv[4] if len(sys.argv) > 4 else None)
     color = normalize_hex_color(sys.argv[3] if len(sys.argv) > 3 else None, theme.success)
-    NotificationWindow(t, m, color, theme.bg, theme.text).show()
+    enable_dpi_awareness()
+    monitor = get_foreground_monitor_rect()  # asked before the pop-up exists, while the game is still in front
+    NotificationWindow(t, m, color, theme.bg, theme.text, monitor).show()
     sys.exit(0)
+
+
+# -------------------- app_identity.py --------------------
+# Pure helpers (no obspython, no Win32) describing "which application was in the foreground".
+
+@dataclass(frozen=True)
+class AppSample:
+    """
+    One look at the foreground window. Any field can be missing: anti-cheats and elevated processes can deny
+    access to the executable path, and a window may have no title.
+    """
+    path: str | None = None  # full path of the executable
+    exe_name: str | None = None  # executable file name only (used when the path could not be read)
+    title: str = ""  # window title. Only used for user rules; it is never written to the log.
+
+    @property
+    def key(self) -> str | None:
+        """What counts as "the same application" when the most recorded one is chosen."""
+        if self.path:
+            return self.path.lower()
+        if self.exe_name:
+            return self.exe_name.lower()
+        return None
+
+    @property
+    def is_empty(self) -> bool:
+        return self.key is None and not self.title
+
+
+def dominant_sample(samples: Iterable[AppSample]) -> AppSample | None:
+    """
+    The application that was in the foreground most often. `samples` must be newest first; on a tie the one that
+    was seen most recently wins, and the returned sample is the newest one of that application.
+    """
+    counts: dict[str, int] = {}
+    newest: dict[str, AppSample] = {}
+    for sample in samples:
+        key = sample.key
+        if key is None:
+            continue
+        counts[key] = counts.get(key, 0) + 1
+        newest.setdefault(key, sample)
+    if not counts:
+        return None
+    best = max(counts, key=lambda k: counts[k])  # max() keeps the first maximum: the most recently seen
+    return newest[best]
+
+
+def match_title_rule(title: str, rules: Sequence[tuple[str, str]]) -> str | None:
+    """
+    Returns the name of the first rule whose pattern is contained in the window title (case-insensitive).
+    """
+    lowered = title.lower()
+    if not lowered:
+        return None
+    for pattern, name in rules:
+        if pattern and pattern.lower() in lowered:
+            return name
+    return None
+
+
+# -------------------- file_ops.py --------------------
+# Pure helpers for file moves, the clipboard and window geometry (no obspython, no Win32 calls).
+
+RETRY_DELAYS_S = (0.5, 1.0, 2.0, 4.0)  # waits before the 1st..4th retry of a failed clip move
+_RETRYABLE_WINERRORS = frozenset({5, 32, 33})  # access denied, sharing violation, lock violation
+CF_HDROP = 15  # clipboard format "list of files"
+
+
+def is_retryable_move_error(error: BaseException) -> bool:
+    """
+    True for errors that usually go away by themselves: the file is briefly locked (antivirus scan, sync client,
+    the muxer still closing it). A missing file or a different drive will not fix itself.
+    """
+    if isinstance(error, PermissionError):
+        return True
+    return isinstance(error, OSError) and getattr(error, "winerror", None) in _RETRYABLE_WINERRORS
+
+
+def build_hdrop_payload(path: str) -> bytes:
+    """
+    Memory block of the CF_HDROP clipboard format with one file: a DROPFILES header
+    (pFiles=20, pt=(0, 0), fNC=0, fWide=1) followed by the double-null-terminated UTF-16 path.
+    """
+    return struct.pack("<IiiII", 20, 0, 0, 0, 1) + (str(path) + "\0\0").encode("utf-16-le")
+
+
+def rect_covers(window: tuple[int, int, int, int], monitor: tuple[int, int, int, int]) -> bool:
+    """
+    True if the window rectangle (left, top, right, bottom) covers the whole monitor rectangle.
+    """
+    return (window[0] <= monitor[0] and window[1] <= monitor[1]
+            and window[2] >= monitor[2] and window[3] >= monitor[3])
+
+
+# -------------------- clip_cleanup.py --------------------
+# Clip retention. SAFETY MODEL: only files that this script itself saved (and recorded in its manifest) can ever be
+# deleted. The clips folder is often OBS's own recording folder, so scanning it would also hit full recordings.
+
+def default_manifest_path() -> Path:
+    return Path(os.environ.get("APPDATA") or tempfile.gettempdir()) / "obs-smart-replays" / "saved_clips.json"
+
+
+class ClipManifest:
+    """
+    {clip path: time it was saved}, stored as JSON. Loaded lazily; every change is written atomically.
+    """
+
+    def __init__(self, path: str | Path):
+        self._path = Path(path)
+        self._lock = Lock()
+        self._clips: dict[str, float] | None = None
+
+    def _loaded(self) -> dict[str, float]:
+        if self._clips is None:
+            self._clips = {}
+            try:
+                data = json.loads(self._path.read_text(encoding="utf-8"))
+                for clip, saved_at in data.get("clips", {}).items():
+                    if isinstance(clip, str) and isinstance(saved_at, (int, float)):
+                        self._clips[clip] = float(saved_at)
+            except (OSError, ValueError, AttributeError):
+                pass  # no manifest yet, or an unreadable one: start empty
+        return self._clips
+
+    def _save(self):
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_name(self._path.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"version": 1, "clips": self._clips}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self._path)
+
+    def add(self, clip_path: str | Path, saved_at: float | None = None):
+        with self._lock:
+            self._loaded()[str(clip_path)] = time.time() if saved_at is None else saved_at
+            self._save()
+
+    def paths(self) -> list[str]:
+        with self._lock:
+            return list(self._loaded())
+
+    def remove_many(self, clip_paths: Iterable[str]):
+        with self._lock:
+            clips = self._loaded()
+            changed = False
+            for clip in clip_paths:
+                changed |= clips.pop(clip, None) is not None
+            if changed:
+                self._save()
+
+
+@dataclass(frozen=True)
+class CleanupCandidate:
+    path: str
+    size: int
+    mtime: float
+
+
+@dataclass
+class CleanupReport:
+    dry_run: bool
+    tracked: int = 0
+    selected: list[CleanupCandidate] = field(default_factory=list)
+    deleted: list[str] = field(default_factory=list)
+    freed_bytes: int = 0
+    pruned: int = 0  # manifest entries whose file no longer exists
+    errors: list[str] = field(default_factory=list)
+
+
+def _norm(path: str | Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def plan_cleanup(candidates: Iterable[CleanupCandidate],
+                 now: float,
+                 max_age_days: int,
+                 max_total_bytes: int,
+                 protect_seconds: float = 3600,
+                 protected_paths: Iterable[str | Path] = ()) -> list[CleanupCandidate]:
+    """
+    Chooses what to delete, oldest first: clips older than `max_age_days`, then, if the rest is still bigger than
+    `max_total_bytes`, the oldest of the remaining ones. 0 disables a rule. Clips modified within
+    `protect_seconds` and the `protected_paths` are never chosen.
+    """
+    candidates = list(candidates)
+    protected = {_norm(p) for p in protected_paths}
+
+    def is_protected(c: CleanupCandidate) -> bool:
+        return now - c.mtime < protect_seconds or _norm(c.path) in protected
+
+    selected: dict[str, CleanupCandidate] = {}
+    if max_age_days > 0:
+        cutoff = now - max_age_days * 86400
+        for c in candidates:
+            if c.mtime < cutoff and not is_protected(c):
+                selected[c.path] = c
+
+    if max_total_bytes > 0:
+        remaining = sum(c.size for c in candidates if c.path not in selected)
+        for c in sorted(candidates, key=lambda c: c.mtime):
+            if remaining <= max_total_bytes:
+                break
+            if c.path in selected or is_protected(c):
+                continue
+            selected[c.path] = c
+            remaining -= c.size
+
+    return sorted(selected.values(), key=lambda c: c.mtime)
+
+
+def run_cleanup(manifest: ClipManifest,
+                now: float,
+                max_age_days: int,
+                max_total_bytes: int,
+                dry_run: bool,
+                links_folder: str | Path | None = None,
+                protect_seconds: float = 3600,
+                protected_paths: Iterable[str | Path] = (),
+                remove: Callable[[str], None] = os.remove) -> CleanupReport:
+    """
+    Applies the retention rules to the clips recorded in the manifest. With `dry_run` nothing is deleted.
+    A hard link of a deleted clip in `links_folder` (same file) is deleted too, otherwise no space is freed.
+    """
+    report = CleanupReport(dry_run=dry_run)
+    candidates, missing = [], []
+    for clip in manifest.paths():
+        try:
+            st = os.stat(clip)
+        except FileNotFoundError:
+            missing.append(clip)
+            continue
+        except OSError as e:
+            report.errors.append(f"{clip}: {e}")
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            missing.append(clip)
+            continue
+        candidates.append(CleanupCandidate(clip, st.st_size, st.st_mtime))
+    report.tracked = len(candidates)
+
+    report.selected = plan_cleanup(candidates, now, max_age_days, max_total_bytes, protect_seconds, protected_paths)
+
+    for c in report.selected:
+        if dry_run:
+            report.freed_bytes += c.size
+            continue
+        link = None
+        if links_folder:
+            candidate_link = Path(links_folder) / Path(c.path).name
+            try:
+                if candidate_link.is_file() and os.path.samefile(candidate_link, c.path):
+                    link = candidate_link
+            except OSError:
+                link = None
+        try:
+            remove(c.path)
+        except OSError as e:
+            report.errors.append(f"{c.path}: {e}")
+            continue
+        report.deleted.append(c.path)
+        report.freed_bytes += c.size
+        if link is not None:
+            try:
+                remove(str(link))
+            except OSError as e:
+                report.errors.append(f"{link}: {e}")
+
+    report.pruned = len(missing)
+    if not dry_run:
+        manifest.remove_many(report.deleted + missing)
+    elif missing:
+        manifest.remove_many(missing)
+    return report
 
 
 # -------------------- globals.py --------------------
@@ -317,7 +698,7 @@ user32 = ctypes.windll.user32
 
 
 class CONSTANTS:
-    VERSION = "1.1.2"
+    VERSION = "1.2.0"
     OBS_VERSION_STRING = obs.obs_get_version_string()
     OBS_VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)')
     OBS_VERSION = [int(i) for i in OBS_VERSION_RE.match(OBS_VERSION_STRING).groups()]
@@ -334,10 +715,16 @@ class CONSTANTS:
 
 class VARIABLES:
     update_available: bool = False
-    clip_exe_history: deque[Path, ...] | None = None
+    clip_exe_history: deque | None = None  # deque[AppSample], newest first
     video_exe_history: defaultdict[Path, int] | None = None  # {Path(path/to/executable): active_seconds_amount
     exe_path_on_video_stopping_event: Path | None = None
     aliases: dict[Path, str] = {}
+    title_rules: list[tuple[str, str]] = []  # [(window title part, clip name)], from "title: ... > Name" aliases
+    last_clip_path: Path | None = None
+    pending_moves: list = []  # clip moves waiting for a retry (see obs_events_callbacks.py)
+    pending_timer_active: bool = False
+    cleanup_running: bool = False
+    cleanup_last_run: float | None = None  # time.monotonic() of the last start
     script_settings = None
     hotkey_ids: dict = {}
     force_mode = None
@@ -361,6 +748,17 @@ class VideoNamingModes(Enum):
     CURRENT_SCENE = 2
 
 
+class LastClipActions(Enum):
+    COPY_TO_CLIPBOARD = 0
+    REVEAL_IN_EXPLORER = 1
+    OPEN_FILE = 2
+
+
+class CleanupModes(Enum):
+    DRY_RUN = 0
+    DELETE = 1
+
+
 class PopupPathDisplayModes(Enum):
     FULL_PATH = 0
     FOLDER_AND_FILE = 1
@@ -376,6 +774,7 @@ class PropertiesNames:
     GR_POPUP_NOTIFICATION_SETTINGS = "popup_notification_settings"
     GR_ALIASES_SETTINGS = "aliases_settings"
     GR_OTHER_SETTINGS = "other_settings"
+    GR_CLEANUP_SETTINGS = "cleanup_settings"
 
     # Clips path settings
     PROP_CLIPS_BASE_PATH = "clips_base_path"
@@ -452,6 +851,18 @@ class PropertiesNames:
     BTN_ALIASES_IMPORT = "aliases_import_btn"
 
     # Other section
+    # Last clip hotkey
+    PROP_LASTCLIP_ENABLE = "lastclip_enable"
+    PROP_LASTCLIP_ACTION = "lastclip_action"
+    TXT_LASTCLIP_DESC = "lastclip_desc"
+
+    # Clip cleanup
+    TXT_CLEANUP_DESC = "cleanup_desc"
+    PROP_CLEANUP_MAX_AGE_DAYS = "cleanup_max_age_days"
+    PROP_CLEANUP_MAX_SIZE_GB = "cleanup_max_size_gb"
+    PROP_CLEANUP_MODE = "cleanup_mode"
+    BTN_CLEANUP_RUN_NOW = "cleanup_run_now_btn"
+
     PROP_RESTART_BUFFER = "restart_buffer"
     PROP_RESTART_BUFFER_LOOP = "restart_buffer_loop"
     TXT_RESTART_BUFFER_LOOP = "restart_buffer_loop_desc"
@@ -460,6 +871,7 @@ class PropertiesNames:
     HK_SAVE_BUFFER_MODE_1 = "save_buffer_force_mode_1"
     HK_SAVE_BUFFER_MODE_2 = "save_buffer_force_mode_2"
     HK_SAVE_BUFFER_MODE_3 = "save_buffer_force_mode_3"
+    HK_LAST_CLIP = "last_clip_action"
     HK_SAVE_VIDEO_MODE_1 = "save_video_force_mode_1"
     HK_SAVE_VIDEO_MODE_2 = "save_video_force_mode_2"
     HK_SAVE_VIDEO_MODE_3 = "save_video_force_mode_3"
@@ -1606,7 +2018,9 @@ def setup_aliases_settings(group_obj):
         description="Executable (.exe) files often have names that don't match the actual game title "
                     "(e.g., the game is called Deadlock, but the .exe file is named project8.exe)."
                     "You can create an alias for the executable file or folder. "
-                    "Smart Replays will use this alias for renaming, rather than the .exe file name.",
+                    "Smart Replays will use this alias for renaming, rather than the .exe file name. "
+                    "A line starting with title: matches the window title instead, e.g. "
+                    "title: Minecraft > Minecraft (for programs like javaw.exe).",
         type=obs.OBS_TEXT_INFO
     )
 
@@ -1636,7 +2050,8 @@ def setup_aliases_settings(group_obj):
         description="""
     <div style="font-size: 14px">
     <span style="color: red">Invalid format.<br></span>
-    <span style="color: orange">Required format: DISK:\\path\\to\\folder\\or\\executable > ClipName<br></span>
+    <span style="color: orange">Required format: DISK:\\path\\to\\folder\\or\\executable > ClipName<br>
+    or: title: part of the window title > ClipName<br></span>
     <span style="color: lightgreen">Example: C:\\Program Files\\Minecraft > Minecraft</span>
     </div>""",
         type=obs.OBS_TEXT_INFO
@@ -1700,7 +2115,62 @@ def setup_aliases_settings(group_obj):
     obs.obs_property_set_modified_callback(aliases_list, update_aliases_callback)
 
 
+def setup_cleanup_settings(group_obj):
+    obs.obs_properties_add_text(
+        props=group_obj,
+        name=PN.TXT_CLEANUP_DESC,
+        description="Deletes old clips saved by this script (only those: a clip is remembered from the moment "
+                    "it is saved while this group is checked). Runs in the background, at most once an hour. "
+                    "Start with Dry run: it only writes into the Script Log what would be deleted.",
+        type=obs.OBS_TEXT_INFO
+    )
+    add_tip(obs.obs_properties_add_int(
+        props=group_obj,
+        name=PN.PROP_CLEANUP_MAX_AGE_DAYS,
+        description="Delete clips older than (days)",
+        min=0, max=3650, step=1
+    ), "0 = don't delete by age.")
+    add_tip(obs.obs_properties_add_int(
+        props=group_obj,
+        name=PN.PROP_CLEANUP_MAX_SIZE_GB,
+        description="Keep at most (GB)",
+        min=0, max=100000, step=1
+    ), "0 = no size limit. The oldest clips are deleted first. Clips saved in the last hour are never deleted.")
+
+    mode_prop = obs.obs_properties_add_list(
+        props=group_obj,
+        name=PN.PROP_CLEANUP_MODE,
+        description="Action",
+        type=obs.OBS_COMBO_TYPE_LIST,
+        format=obs.OBS_COMBO_FORMAT_INT
+    )
+    obs.obs_property_list_add_int(mode_prop, "Dry run (log only)", CleanupModes.DRY_RUN.value)
+    obs.obs_property_list_add_int(mode_prop, "Delete permanently", CleanupModes.DELETE.value)
+
+    obs.obs_properties_add_button(group_obj, PN.BTN_CLEANUP_RUN_NOW, "Run cleanup now", run_cleanup_now_callback)
+
+
 def setup_other_settings(group_obj):
+    # ----- Last clip hotkey -----
+    add_tip(obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_LASTCLIP_ENABLE,
+        description="Enable the last clip hotkey",
+    ), "Set the hotkey in File -> Settings -> Hotkeys: \"[Smart Replays] Copy / open the last clip\".")
+    last_clip_action = obs.obs_properties_add_list(
+        props=group_obj,
+        name=PN.PROP_LASTCLIP_ACTION,
+        description="Last clip action",
+        type=obs.OBS_COMBO_TYPE_LIST,
+        format=obs.OBS_COMBO_FORMAT_INT
+    )
+    add_tip(last_clip_action, "Showing or opening is skipped while a fullscreen window is active: "
+                              "it would minimize the game. Copying to the clipboard has no such limit.")
+    obs.obs_property_list_add_int(last_clip_action, "Copy the file to the clipboard", LastClipActions.COPY_TO_CLIPBOARD.value)
+    obs.obs_property_list_add_int(last_clip_action, "Show it in Explorer", LastClipActions.REVEAL_IN_EXPLORER.value)
+    obs.obs_property_list_add_int(last_clip_action, "Open it in the default player", LastClipActions.OPEN_FILE.value)
+
+
     obs.obs_properties_add_text(
         props=group_obj,
         name=PN.TXT_RESTART_BUFFER_LOOP,
@@ -1747,6 +2217,7 @@ def script_properties():
     notification_gr = obs.obs_properties_create()
     popup_gr = obs.obs_properties_create()
     aliases_gr = obs.obs_properties_create()
+    cleanup_gr = obs.obs_properties_create()
     other_gr = obs.obs_properties_create()
 
     obs.obs_properties_add_group(p, PN.GR_CLIPS_PATH_SETTINGS, "Clip path settings", obs.OBS_GROUP_NORMAL, clip_path_gr)
@@ -1754,6 +2225,7 @@ def script_properties():
     obs.obs_properties_add_group(p, PN.GR_SOUND_NOTIFICATION_SETTINGS, "Sound notifications", obs.OBS_GROUP_CHECKABLE, notification_gr)
     obs.obs_properties_add_group(p, PN.GR_POPUP_NOTIFICATION_SETTINGS, "Popup notifications", obs.OBS_GROUP_CHECKABLE, popup_gr)
     obs.obs_properties_add_group(p, PN.GR_ALIASES_SETTINGS, "Aliases", obs.OBS_GROUP_NORMAL, aliases_gr)
+    obs.obs_properties_add_group(p, PN.GR_CLEANUP_SETTINGS, "Clip cleanup", obs.OBS_GROUP_CHECKABLE, cleanup_gr)
     obs.obs_properties_add_group(p, PN.GR_OTHER_SETTINGS, "Other", obs.OBS_GROUP_NORMAL, other_gr)
 
     # ------ Setup properties ------
@@ -1762,6 +2234,7 @@ def script_properties():
     setup_notifications_settings(notification_gr)
     setup_popup_notification_settings(popup_gr)
     setup_aliases_settings(aliases_gr)
+    setup_cleanup_settings(cleanup_gr)
     setup_other_settings(other_gr)
 
     return p
@@ -1867,6 +2340,15 @@ def rescan_games_callback(p, prop):
     obs.obs_property_set_description(obs.obs_properties_get(p, PN.TXT_CLIPS_GAME_NAMES_FOUND),
                                      GAME_INDEX_CACHE.describe())
     return True
+
+
+def run_cleanup_now_callback(*args):
+    """
+    "Run cleanup now" button: runs the clip cleanup once with the current settings (see the log).
+    """
+    if not maybe_start_cleanup(force=True):
+        print("The clip cleanup is already running.")
+    return False
 
 
 def play_success_sound_callback(*args):
@@ -2030,6 +2512,202 @@ def get_active_window_pid() -> int | None:
     return pid.value
 
 
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000  # does not include any right to read the process's memory
+TH32CS_SNAPPROCESS = 0x2
+GA_ROOT = 2
+MONITOR_DEFAULTTONEAREST = 2
+GMEM_MOVEABLE = 0x2
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", ctypes.c_wchar * 260)]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD)]
+
+
+_WINAPI = None
+
+
+def _winapi() -> SimpleNamespace:
+    """
+    Private kernel32 / user32 handles with explicit argument and result types (64-bit handles must not be
+    truncated to int). They are private on purpose: argtypes set on the shared `ctypes.windll` functions would
+    leak into every other Python script running inside OBS.
+    """
+    global _WINAPI
+    if _WINAPI is None:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        u = ctypes.WinDLL("user32", use_last_error=True)
+
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.restype = wintypes.BOOL
+        k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                 ctypes.POINTER(wintypes.DWORD)]
+        k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k.Process32FirstW.restype = wintypes.BOOL
+        k.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k.Process32NextW.restype = wintypes.BOOL
+        k.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        k.GlobalAlloc.restype = wintypes.HANDLE
+        k.GlobalLock.argtypes = [wintypes.HANDLE]
+        k.GlobalLock.restype = ctypes.c_void_p
+        k.GlobalUnlock.argtypes = [wintypes.HANDLE]
+        k.GlobalUnlock.restype = wintypes.BOOL
+        k.GlobalFree.argtypes = [wintypes.HANDLE]
+        k.GlobalFree.restype = wintypes.HANDLE
+
+        u.GetForegroundWindow.argtypes = []
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.GetWindowTextW.restype = ctypes.c_int
+        u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u.GetClassNameW.restype = ctypes.c_int
+        u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u.GetWindowRect.restype = wintypes.BOOL
+        u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        u.MonitorFromWindow.restype = wintypes.HANDLE
+        u.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+        u.GetMonitorInfoW.restype = wintypes.BOOL
+        u.OpenClipboard.argtypes = [wintypes.HWND]
+        u.OpenClipboard.restype = wintypes.BOOL
+        u.EmptyClipboard.argtypes = []
+        u.EmptyClipboard.restype = wintypes.BOOL
+        u.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        u.SetClipboardData.restype = wintypes.HANDLE
+        u.CloseClipboard.argtypes = []
+        u.CloseClipboard.restype = wintypes.BOOL
+        _WINAPI = SimpleNamespace(k=k, u=u)
+    return _WINAPI
+
+
+def _query_image_path(pid: int | None) -> str | None:
+    """
+    Full path of a process's executable, or None if it can't be read (process gone, access denied).
+    Needs only PROCESS_QUERY_LIMITED_INFORMATION: no right to read the process's memory is requested.
+    """
+    if not pid:
+        return None
+    w = _winapi()
+    handle = w.k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buffer))
+        if w.k.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            return buffer.value or None
+        return None
+    finally:
+        w.k.CloseHandle(handle)
+
+
+def _toolhelp_exe_name(pid: int | None) -> str | None:
+    """
+    Executable FILE NAME of a process from a process snapshot. It needs no handle to the process at all, so it works
+    when the path can't be read, but it gives no folder.
+    """
+    if not pid:
+        return None
+    w = _winapi()
+    snapshot = w.k.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snapshot in (None, 0, ctypes.c_void_p(-1).value):
+        return None
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = w.k.Process32FirstW(snapshot, ctypes.byref(entry))
+        while ok:
+            if entry.th32ProcessID == pid:
+                return entry.szExeFile or None
+            ok = w.k.Process32NextW(snapshot, ctypes.byref(entry))
+        return None
+    finally:
+        w.k.CloseHandle(snapshot)
+
+
+def _get_window_title(hwnd) -> str:
+    """
+    Title of a top-level window. For a window of another process GetWindowText reads the stored caption and does
+    not send it a message, so a hung game can't stall OBS here.
+    """
+    buffer = ctypes.create_unicode_buffer(512)
+    _winapi().u.GetWindowTextW(hwnd, buffer, len(buffer))
+    return buffer.value
+
+
+def _real_app_pid(hwnd, host_pid: int) -> int:
+    """
+    UWP / Microsoft Store apps are hosted: the foreground window belongs to ApplicationFrameHost.exe and the real
+    app is the process of one of its child windows.
+    """
+    w = _winapi()
+    found: list[int] = []
+    enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def on_child(child_hwnd, _lparam):
+        child_pid = wintypes.DWORD()
+        w.u.GetWindowThreadProcessId(child_hwnd, ctypes.byref(child_pid))
+        if child_pid.value and child_pid.value != host_pid:
+            found.append(child_pid.value)
+            return False
+        return True
+
+    w.u.EnumChildWindows.argtypes = [wintypes.HWND, enum_proc_type, wintypes.LPARAM]
+    w.u.EnumChildWindows.restype = wintypes.BOOL
+    w.u.EnumChildWindows(hwnd, enum_proc_type(on_child), 0)
+    return found[0] if found else host_pid
+
+
+def get_foreground_app() -> AppSample:
+    """
+    Identifies the foreground application as well as the system allows. Never raises: whatever can't be read is
+    left empty in the result.
+
+    Order: executable path (limited access right) -> executable file name from a process snapshot -> nothing.
+    The window title is returned too, for the user's title rules.
+    """
+    try:
+        w = _winapi()
+        hwnd = w.u.GetForegroundWindow()
+        if not hwnd:
+            return AppSample()
+        pid = wintypes.DWORD()
+        w.u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        title = _get_window_title(hwnd)
+
+        path = _query_image_path(pid.value)
+        exe_name = Path(path).name if path else _toolhelp_exe_name(pid.value)
+        if exe_name and exe_name.lower() == "applicationframehost.exe":
+            real_pid = _real_app_pid(hwnd, pid.value)
+            if real_pid != pid.value:
+                path = _query_image_path(real_pid)
+                exe_name = Path(path).name if path else _toolhelp_exe_name(real_pid)
+        return AppSample(path=path, exe_name=None if path else exe_name, title=title)
+    except Exception:
+        return AppSample()
+
+
 def get_executable_path(pid: int) -> Path:
     """
     Gets path of process's executable.
@@ -2037,19 +2715,72 @@ def get_executable_path(pid: int) -> Path:
     :param pid: process ID.
     :return: Executable path.
     """
-    process_handle = ctypes.windll.kernel32.OpenProcess(0x0400 | 0x0010, False, pid)
-    # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+    path = _query_image_path(pid)
+    if path is None:
+        raise OSError(f"Cannot get executable path for process {pid}.")
+    return Path(path)
 
-    if not process_handle:
-        raise OSError(f"Process {pid} does not exist.")
 
-    filename_buffer = ctypes.create_unicode_buffer(260)  # Windows path is 260 characters max.
-    result = ctypes.windll.psapi.GetModuleFileNameExW(process_handle, None, filename_buffer, 260)
-    ctypes.windll.kernel32.CloseHandle(process_handle)
-    if result:
-        return Path(filename_buffer.value)
-    else:
-        raise RuntimeError(f"Cannot get executable path for process {pid}.")
+def is_foreground_fullscreen() -> bool:
+    """
+    True if the foreground window covers its whole monitor (a game in fullscreen or borderless mode).
+    The desktop itself is not counted. Any failure counts as "not fullscreen".
+    """
+    try:
+        w = _winapi()
+        hwnd = w.u.GetForegroundWindow()
+        if not hwnd:
+            return False
+        class_name = ctypes.create_unicode_buffer(256)
+        w.u.GetClassNameW(hwnd, class_name, len(class_name))
+        if class_name.value in ("Progman", "WorkerW"):
+            return False
+        rect = wintypes.RECT()
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        monitor = w.u.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        if not (w.u.GetWindowRect(hwnd, ctypes.byref(rect)) and w.u.GetMonitorInfoW(monitor, ctypes.byref(info))):
+            return False
+        mon = info.rcMonitor
+        return rect_covers((rect.left, rect.top, rect.right, rect.bottom), (mon.left, mon.top, mon.right, mon.bottom))
+    except Exception:
+        return False
+
+
+def copy_file_to_clipboard(path: str | Path) -> bool:
+    """
+    Puts a file on the clipboard like Explorer's "Copy" does (it can be pasted into Explorer, Discord, ...).
+    """
+    payload = build_hdrop_payload(str(path))
+    w = _winapi()
+    handle = w.k.GlobalAlloc(GMEM_MOVEABLE, len(payload))
+    if not handle:
+        return False
+    try:
+        pointer = w.k.GlobalLock(handle)
+        if not pointer:
+            w.k.GlobalFree(handle)
+            return False
+        ctypes.memmove(pointer, payload, len(payload))
+        w.k.GlobalUnlock(handle)
+
+        for _ in range(3):  # another program may hold the clipboard for a moment
+            if w.u.OpenClipboard(None):
+                break
+            time.sleep(0.01)
+        else:
+            w.k.GlobalFree(handle)
+            return False
+        try:
+            w.u.EmptyClipboard()
+            if not w.u.SetClipboardData(CF_HDROP, handle):
+                w.k.GlobalFree(handle)
+                return False
+            return True  # the clipboard owns the memory now
+        finally:
+            w.u.CloseClipboard()
+    except Exception:
+        return False
 
 
 def play_sound(path: str | Path):
@@ -2285,6 +3016,8 @@ def load_aliases(script_settings_dict: dict):
     _print("Loading aliases...")
 
     new_aliases = {}
+    new_title_rules = []
+    seen_title_patterns = set()
     aliases_list = script_settings_dict.get(PN.PROP_ALIASES_LIST)
     if aliases_list is None:
         aliases_list = CONSTANTS.DEFAULT_ALIASES
@@ -2297,6 +3030,19 @@ def load_aliases(script_settings_dict: dict):
         except IndexError:
             raise AliasInvalidFormat(index)
 
+        if path.lower().startswith("title:"):
+            # "title: part of the window title > ClipName": matched against the active window's title.
+            pattern = path[len("title:"):].strip()
+            if not pattern or not name:
+                raise AliasInvalidFormat(index)
+            if any(c in name for c in CONSTANTS.FILENAME_PROHIBITED_CHARS):
+                raise AliasInvalidCharacters(index)
+            if pattern.lower() in seen_title_patterns:
+                raise AliasPathAlreadyExists(index)
+            seen_title_patterns.add(pattern.lower())
+            new_title_rules.append((pattern, name))
+            continue
+
         path = os.path.expandvars(path)
         if any(i in path for i in CONSTANTS.PATH_PROHIBITED_CHARS) or any(i in name for i in CONSTANTS.FILENAME_PROHIBITED_CHARS):
             raise AliasInvalidCharacters(index)
@@ -2307,7 +3053,8 @@ def load_aliases(script_settings_dict: dict):
         new_aliases[Path(path)] = name
 
     VARIABLES.aliases = new_aliases
-    _print(f"{len(VARIABLES.aliases)} aliases are loaded.")
+    VARIABLES.title_rules = new_title_rules
+    _print(f"{len(VARIABLES.aliases)} aliases and {len(VARIABLES.title_rules)} title rules are loaded.")
 
 
 # -------------------- clipname_gen.py --------------------
@@ -2327,66 +3074,84 @@ def gen_clip_base_name(mode: ClipNamingModes | None = None) -> str:
     if mode in [ClipNamingModes.CURRENT_PROCESS, ClipNamingModes.MOST_RECORDED_PROCESS]:
         if mode is ClipNamingModes.CURRENT_PROCESS:
             _print("Clip file name depends on the name of an active app (.exe file name) at the moment of clip saving.")
-            pid = get_active_window_pid()
-            executable_path = get_executable_path(pid)
-            _print(f"Current active window process ID: {pid}")
-            _print(f"Current active window executable: {executable_path}")
-
+            sample = get_foreground_app()
         else:
             _print("Clip file name depends on the name of an app (.exe file name) "
                    "that was active most of the time during the clip recording.")
-            if VARIABLES.clip_exe_history:
-                executable_path = max(VARIABLES.clip_exe_history, key=VARIABLES.clip_exe_history.count)
-            else:
-                executable_path = get_executable_path(get_active_window_pid())
+            sample = dominant_sample(VARIABLES.clip_exe_history or ()) or get_foreground_app()
+        _print(f"Active application: executable {sample.path or sample.exe_name or 'unknown'}")
 
         use_aliases = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_ALIASES)
         detect_games = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_DETECT_GAME_NAMES)
-        return resolve_process_clip_name(executable_path,
-                                         VARIABLES.aliases if use_aliases else {},
-                                         GAME_INDEX_CACHE.lookup if detect_games else None)
+        name = resolve_sample_clip_name(sample,
+                                        VARIABLES.aliases if use_aliases else {},
+                                        VARIABLES.title_rules if use_aliases else [],
+                                        GAME_INDEX_CACHE.lookup if detect_games else None)
+        if name:
+            return name
+
+        _print("The active application could not be identified (access to the process is probably blocked). "
+               "The name of the current scene is used instead.")
+        return get_current_scene_name()
 
     else:
         _print("Clip filename depends on the name of the current scene name.")
         return get_current_scene_name()
 
 
+def resolve_sample_clip_name(sample: AppSample,
+                             aliases_dict: dict[Path, str],
+                             title_rules: list[tuple[str, str]],
+                             game_lookup: Callable[[Path], str | None] | None = None) -> str | None:
+    """
+    Chooses the clip name for an application. Priority:
+      1. the user's alias for the executable or one of its parent folders;
+      2. the user's title rule matching the window title (e.g. javaw.exe running Minecraft);
+      3. the game name from the installed launchers (only if `game_lookup` is given);
+      4. the executable's file name without extension.
+    Returns None if nothing identifies the application. The window title is never written to the log.
+    """
+    if sample.path:
+        executable_path = Path(sample.path)
+        _print(f'Searching for {executable_path} in aliases list...')
+        if alias := get_alias(executable_path, aliases_dict):
+            _print(f'Alias found: {alias}.')
+            return alias
+
+    if sample.title and (rule_name := match_title_rule(sample.title, title_rules)):
+        _print(f"A title rule matched: {rule_name}.")
+        return rule_name
+
+    if sample.path:
+        if game_lookup is not None:
+            try:
+                game_name = game_lookup(executable_path)
+            except Exception:
+                _print("Game name lookup failed:")
+                _print(traceback.format_exc())
+                game_name = None
+            if game_name:
+                _print(f"Game name found: {game_name}.")
+                return game_name
+            _print(f"{executable_path} doesn't belong to any known game.")
+
+        _print(f"{executable_path} or its parents weren't found in aliases list. "
+               f"Assigning the name of the executable: {executable_path.stem}")
+        return executable_path.stem
+
+    if sample.exe_name:
+        _print(f"The folder of the executable is unknown. Assigning the name of the executable: {Path(sample.exe_name).stem}")
+        return Path(sample.exe_name).stem
+    return None
+
+
 def resolve_process_clip_name(executable_path: str | Path,
                               aliases_dict: dict[Path, str],
                               game_lookup: Callable[[Path], str | None] | None = None) -> str:
     """
-    Chooses the clip name for an executable. Priority:
-      1. the user's alias for the executable or one of its parent folders;
-      2. the game name from the installed launchers (only if `game_lookup` is given);
-      3. the executable's file name without extension.
-    A failing `game_lookup` never fails the save: it just falls through to the next rule.
-
-    :param executable_path: path of the executable.
-    :param aliases_dict: aliases to use; pass an empty dict when aliases are switched off.
-    :param game_lookup: function returning a (filename-safe) game name for an executable, or None.
+    Clip name for an executable whose path is known (alias, game name, file name; see `resolve_sample_clip_name`).
     """
-    executable_path = Path(executable_path)
-
-    _print(f'Searching for {executable_path} in aliases list...')
-    if alias := get_alias(executable_path, aliases_dict):
-        _print(f'Alias found: {alias}.')
-        return alias
-
-    if game_lookup is not None:
-        try:
-            game_name = game_lookup(executable_path)
-        except Exception:
-            _print("Game name lookup failed:")
-            _print(traceback.format_exc())
-            game_name = None
-        if game_name:
-            _print(f"Game name found: {game_name}.")
-            return game_name
-        _print(f"{executable_path} doesn't belong to any known game.")
-
-    _print(f"{executable_path} or its parents weren't found in aliases list. "
-           f"Assigning the name of the executable: {executable_path.stem}")
-    return executable_path.stem
+    return resolve_sample_clip_name(AppSample(path=str(executable_path)), aliases_dict, [], game_lookup)
 
 
 def get_alias(executable_path: str | Path, aliases_dict: dict[Path, str]) -> str | None:
@@ -2472,9 +3237,22 @@ def ensure_unique_filename(file_path: str | Path) -> Path:
 
 
 # -------------------- save_buffer.py --------------------
-def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
+@dataclass
+class ClipMovePlan:
     """
-    Moves / renames the clip OBS has just saved according to the script settings.
+    Everything decided about a clip move (clip name, destination), before any file is touched.
+    Made once per saved clip, so a retry doesn't re-read the foreground application or the settings.
+    """
+    old_path: Path
+    new_folder: Path
+    filename: str
+    clip_name: str
+    links_folder: str | None = None  # None: don't create a hard link
+
+
+def plan_clip_move(mode: ClipNamingModes | None = None) -> ClipMovePlan:
+    """
+    Decides how the clip OBS has just saved is renamed / moved, according to the script settings.
 
     * "Use file name template" off -> the clip keeps the file name OBS gave it, except that, if "replace the prefix"
       is on, the prefix OBS put in front of it (e.g. "Replay") becomes the clip name.
@@ -2510,24 +3288,47 @@ def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
     if save_to_folder:
         new_folder = new_folder / clip_name
 
-    new_path = new_folder / filename
-    if os.path.normcase(os.path.abspath(new_path)) == os.path.normcase(os.path.abspath(old_file_path)):
+    links_folder = None
+    if obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_CREATE_LINKS):
+        links_folder = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_CLIPS_LINKS_FOLDER_PATH)
+
+    return ClipMovePlan(old_file_path, new_folder, filename, clip_name, links_folder)
+
+
+def execute_clip_move(plan: ClipMovePlan) -> Path:
+    """
+    Moves the clip as planned and returns its final path. Raises OSError if the move fails
+    (see `is_retryable_move_error` for the errors worth retrying). The hard link is best-effort.
+    """
+    new_path = plan.new_folder / plan.filename
+    if os.path.normcase(os.path.abspath(new_path)) == os.path.normcase(os.path.abspath(plan.old_path)):
         # Without this check ensure_unique_filename() would see the clip itself and rename it to "name (1)".
         _print("The clip is already at the destination path, it is left as it is.")
-        new_path = old_file_path
+        new_path = plan.old_path
     else:
-        os.makedirs(str(new_folder), exist_ok=True)
+        os.makedirs(str(plan.new_folder), exist_ok=True)
         new_path = ensure_unique_filename(new_path)
         _print(f"New clip file path: {new_path}")
 
-        os.rename(str(old_file_path), str(new_path))
+        os.rename(str(plan.old_path), str(new_path))
         _print("Clip file successfully moved.")
-        os.utime(new_folder)
+        os.utime(plan.new_folder)
 
-    if obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_CREATE_LINKS):
-        links_folder = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_CLIPS_LINKS_FOLDER_PATH)
-        create_hard_link(new_path, links_folder)
-    return clip_name, new_path
+    if plan.links_folder:
+        try:
+            create_hard_link(new_path, plan.links_folder)
+        except Exception:
+            _print("The hard link of the clip could not be created:")
+            _print(traceback.format_exc())
+    return new_path
+
+
+def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
+    """
+    Plans and executes the clip move in one go (no retries).
+    """
+    plan = plan_clip_move(mode)
+    return plan.clip_name, execute_clip_move(plan)
 
 
 def save_buffer_with_force_mode(mode: ClipNamingModes):
@@ -2581,6 +3382,101 @@ def on_buffer_recording_stopped_callback(event):
     VARIABLES.clip_exe_history.clear()
 
 
+@dataclass
+class PendingMove:
+    """
+    A clip move that failed because the file was locked and is waiting for a retry.
+    """
+    plan: ClipMovePlan
+    display_mode: PopupPathDisplayModes
+    attempt: int = 0  # retries already scheduled
+    due: float = 0.0  # time.monotonic() of the next try
+
+
+def release_force_mode():
+    """
+    Ends the hotkey's "force mode" of a save request (the naming mode was already read).
+    """
+    if VARIABLES.force_mode:
+        VARIABLES.force_mode = None
+        if CONSTANTS.CLIPS_FORCE_MODE_LOCK.locked():
+            CONSTANTS.CLIPS_FORCE_MODE_LOCK.release()
+
+
+def complete_clip_save(path: Path, display_mode: PopupPathDisplayModes):
+    """
+    Everything that follows a saved clip once it is at its final place.
+    """
+    VARIABLES.last_clip_path = path
+    track_saved_clip(path)
+
+    if obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_RESTART_BUFFER):
+        # IMPORTANT
+        # I don't know why, but it seems like stopping and starting replay buffering should be in the separate thread.
+        # Otherwise it can "stuck" on stopping.
+        Thread(target=restart_replay_buffering, daemon=True).start()
+
+    notify(True, path, path_display_mode=display_mode)
+    maybe_start_cleanup()
+
+
+def attempt_clip_move(pending: PendingMove):
+    """
+    Moves the clip. If it is locked (antivirus, sync client...) the move is retried a few times with growing delays
+    from OBS's timer (never by sleeping). If it stays locked the clip keeps the file name OBS gave it: it is saved,
+    just not renamed. Other errors are raised.
+    """
+    try:
+        new_path = execute_clip_move(pending.plan)
+    except Exception as e:
+        if not is_retryable_move_error(e):
+            raise
+        if pending.attempt < len(RETRY_DELAYS_S):
+            delay = RETRY_DELAYS_S[pending.attempt]
+            pending.attempt += 1
+            pending.due = time.monotonic() + delay
+            VARIABLES.pending_moves.append(pending)
+            if not VARIABLES.pending_timer_active:
+                VARIABLES.pending_timer_active = True
+                obs.timer_add(process_pending_moves, 250)
+            _print(f"The clip file is locked ({e}). Retry {pending.attempt} of {len(RETRY_DELAYS_S)} in {delay}s.")
+            return
+        _print(f"The clip file stayed locked ({e}). It keeps the file name OBS gave it: {pending.plan.old_path}")
+        new_path = pending.plan.old_path
+    complete_clip_save(new_path, pending.display_mode)
+
+
+def process_pending_moves():
+    """
+    OBS timer callback: retries the clip moves that are due. Removes itself when nothing is left to retry.
+    """
+    now = time.monotonic()
+    due = [p for p in VARIABLES.pending_moves if p.due <= now]
+    VARIABLES.pending_moves = [p for p in VARIABLES.pending_moves if p.due > now]
+
+    for pending in due:
+        try:
+            attempt_clip_move(pending)
+        except Exception:
+            _print("An error occurred while moving file to the new destination.")
+            _print(traceback.format_exc())
+            notify(False, Path(), path_display_mode=pending.display_mode)
+
+    if not VARIABLES.pending_moves:
+        obs.timer_remove(process_pending_moves)
+        VARIABLES.pending_timer_active = False
+
+
+def stop_pending_moves():
+    """
+    Forgets the clip moves waiting for a retry (script unload). Those clips keep the file name OBS gave them.
+    """
+    obs.timer_remove(process_pending_moves)
+    VARIABLES.pending_moves = []
+    VARIABLES.pending_timer_active = False
+    release_force_mode()
+
+
 def on_buffer_save_callback(event):
     if event is not obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED:
         return
@@ -2592,19 +3488,14 @@ def on_buffer_save_callback(event):
     _print(f"{'SAVING BUFFER':->50}")
 
     try:
-        clip_name, path = move_clip_file(mode=VARIABLES.force_mode)
-        if obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_RESTART_BUFFER):
-            # IMPORTANT
-            # I don't know why, but it seems like stopping and starting replay buffering should be in the separate thread.
-            # Otherwise it can "stuck" on stopping.
-            Thread(target=restart_replay_buffering, daemon=True).start()
-
-        if VARIABLES.force_mode:
-            VARIABLES.force_mode = None
-            CONSTANTS.CLIPS_FORCE_MODE_LOCK.release()
-
-        notify(True, path, path_display_mode=path_display_type)
-    except:
+        try:
+            plan = plan_clip_move(mode=VARIABLES.force_mode)
+        finally:
+            # The naming mode of the hotkey is used up now. Released even when planning fails, otherwise
+            # the hotkeys would stay blocked.
+            release_force_mode()
+        attempt_clip_move(PendingMove(plan, path_display_type))
+    except Exception:
         _print("An error occurred while moving file to the new destination.")
         _print(traceback.format_exc())
         notify(False, Path(), path_display_mode=path_display_type)
@@ -2665,9 +3556,9 @@ def append_clip_exe_history():
     Adds current active executable path in clip exe history.
     """
     with suppress(Exception):
-        pid = get_active_window_pid()
-        exe = get_executable_path(pid)
-        VARIABLES.clip_exe_history.appendleft(exe)
+        sample = get_foreground_app()
+        if not sample.is_empty:
+            VARIABLES.clip_exe_history.appendleft(sample)
 
 
 def append_video_exe_history():
@@ -2680,6 +3571,121 @@ def append_video_exe_history():
         VARIABLES.video_exe_history[exe] += 1
 
 
+def last_clip_hotkey_action(pressed: bool):
+    """
+    Hotkey: copies the last saved clip to the clipboard (as a file), shows it in Explorer or opens it.
+    Showing / opening is skipped while a fullscreen window is active: it would minimize the game.
+    """
+    if not pressed or not obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_LASTCLIP_ENABLE):
+        return
+
+    path = VARIABLES.last_clip_path
+    if path is None or not Path(path).is_file():
+        _print("There is no last clip to work with.")
+        return
+    if VARIABLES.pending_moves:
+        _print("The last clip is still being moved. Try again in a few seconds.")
+        return
+
+    try:
+        action = LastClipActions(obs.obs_data_get_int(VARIABLES.script_settings, PN.PROP_LASTCLIP_ACTION))
+        if action is LastClipActions.COPY_TO_CLIPBOARD:
+            if copy_file_to_clipboard(path):
+                _print(f"The clip is copied to the clipboard: {path}")
+                if (obs.obs_data_get_bool(VARIABLES.script_settings, PN.GR_POPUP_NOTIFICATION_SETTINGS)
+                        and obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_POPUP_CLIPS_ON_SUCCESS)):
+                    show_popup("Clip copied", f"Copied to the clipboard: {Path(path).name}", True)
+            else:
+                _print("The clip could not be copied to the clipboard.")
+            return
+
+        if is_foreground_fullscreen():
+            _print("A fullscreen window is active, the clip is not opened (it would minimize the game).")
+            return
+        if action is LastClipActions.REVEAL_IN_EXPLORER:
+            subprocess.Popen(f'explorer /select,"{path}"')
+        else:
+            os.startfile(str(path))
+    except Exception:
+        _print("The last clip action failed:")
+        _print(traceback.format_exc())
+
+
+# -------------------- cleanup_tasks.py --------------------
+CLIP_MANIFEST = ClipManifest(default_manifest_path())
+CLEANUP_INTERVAL_S = 3600  # automatic runs: at most once an hour
+
+
+def cleanup_enabled() -> bool:
+    return obs.obs_data_get_bool(VARIABLES.script_settings, PN.GR_CLEANUP_SETTINGS)
+
+
+def track_saved_clip(path: Path | str):
+    """
+    Records a clip saved by the script, so the cleanup is allowed to delete it later (and nothing else).
+    """
+    if not cleanup_enabled():
+        return
+    try:
+        CLIP_MANIFEST.add(str(path))
+    except Exception:
+        _print("The clip could not be added to the cleanup manifest:")
+        _print(traceback.format_exc())
+
+
+def maybe_start_cleanup(force: bool = False) -> bool:
+    """
+    Starts the cleanup in a background thread (it only scans a short list and deletes files, but it must never run
+    on OBS's thread). Automatic runs happen only when the option is on and at most once an hour; `force` is used by
+    the "Run cleanup now" button. The settings are read here, in OBS's thread, and handed to the worker.
+    """
+    if VARIABLES.cleanup_running:
+        return False
+    if not force:
+        if not cleanup_enabled():
+            return False
+        last = VARIABLES.cleanup_last_run
+        if last is not None and time.monotonic() - last < CLEANUP_INTERVAL_S:
+            return False
+
+    settings = VARIABLES.script_settings
+    links_folder = None
+    if obs.obs_data_get_bool(settings, PN.PROP_CLIPS_CREATE_LINKS):
+        links_folder = obs.obs_data_get_string(settings, PN.PROP_CLIPS_LINKS_FOLDER_PATH) or None
+
+    VARIABLES.cleanup_running = True
+    VARIABLES.cleanup_last_run = time.monotonic()
+    Thread(target=cleanup_worker, daemon=True, kwargs=dict(
+        max_age_days=obs.obs_data_get_int(settings, PN.PROP_CLEANUP_MAX_AGE_DAYS),
+        max_total_bytes=obs.obs_data_get_int(settings, PN.PROP_CLEANUP_MAX_SIZE_GB) * 1024 ** 3,
+        dry_run=obs.obs_data_get_int(settings, PN.PROP_CLEANUP_MODE) != CleanupModes.DELETE.value,
+        links_folder=links_folder,
+        protected_paths=[VARIABLES.last_clip_path] if VARIABLES.last_clip_path else [],
+    )).start()
+    return True
+
+
+def cleanup_worker(max_age_days, max_total_bytes, dry_run, links_folder, protected_paths):
+    try:
+        now = time.time()
+        report = run_cleanup(CLIP_MANIFEST, now, max_age_days, max_total_bytes, dry_run,
+                             links_folder=links_folder, protected_paths=protected_paths)
+        mode = "DRY RUN, nothing is deleted" if dry_run else "deleting"
+        _print(f"Clip cleanup ({mode}): {report.tracked} tracked clips, {len(report.selected)} selected, "
+               f"{report.freed_bytes / 1024 ** 3:.2f} GB; deleted: {len(report.deleted)}; "
+               f"forgotten missing files: {report.pruned}; errors: {len(report.errors)}.")
+        for clip in report.selected[:20]:
+            _print(f"    {'would delete' if dry_run else 'selected'}: {clip.path} "
+                   f"({(now - clip.mtime) / 86400:.0f} days old, {clip.size / 1024 ** 2:.0f} MB)")
+        for error in report.errors[:10]:
+            _print(f"    error: {error}")
+    except Exception:
+        _print("Clip cleanup failed:")
+        _print(traceback.format_exc())
+    finally:
+        VARIABLES.cleanup_running = False
+
+
 # -------------------- hotkeys.py --------------------
 def load_hotkeys():
     keys = (
@@ -2690,7 +3696,9 @@ def load_hotkeys():
          lambda pressed: save_buffer_with_force_mode(ClipNamingModes.MOST_RECORDED_PROCESS) if pressed else None),
 
         (PN.HK_SAVE_BUFFER_MODE_3, "[Smart Replays] Save buffer (active scene)",
-         lambda pressed: save_buffer_with_force_mode(ClipNamingModes.CURRENT_SCENE) if pressed else None)
+         lambda pressed: save_buffer_with_force_mode(ClipNamingModes.CURRENT_SCENE) if pressed else None),
+
+        (PN.HK_LAST_CLIP, "[Smart Replays] Copy / open the last clip", last_clip_hotkey_action)
     )
 
     for key_name, key_desc, key_callback in keys:
@@ -2712,6 +3720,12 @@ def script_defaults(s):
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_ENABLE_HOTKEYS, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_TEMPLATE, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_ALIASES, False)
+    obs.obs_data_set_default_bool(s, PN.PROP_LASTCLIP_ENABLE, False)
+    obs.obs_data_set_default_int(s, PN.PROP_LASTCLIP_ACTION, LastClipActions.COPY_TO_CLIPBOARD.value)
+    obs.obs_data_set_default_bool(s, PN.GR_CLEANUP_SETTINGS, False)
+    obs.obs_data_set_default_int(s, PN.PROP_CLEANUP_MAX_AGE_DAYS, 30)
+    obs.obs_data_set_default_int(s, PN.PROP_CLEANUP_MAX_SIZE_GB, 0)
+    obs.obs_data_set_default_int(s, PN.PROP_CLEANUP_MODE, CleanupModes.DRY_RUN.value)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_REPLACE_PREFIX, False)
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_PREFIX_TO_REPLACE, "Replay")
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_GAME_NAMES, False)
@@ -2751,6 +3765,8 @@ def script_update(settings):
     VARIABLES.script_settings = settings
     _print(obs.obs_data_get_json(VARIABLES.script_settings))
     # Read the launchers' install records now (script load / option enabled), never while saving a clip in-game.
+    if obs.obs_data_get_bool(settings, PN.GR_CLEANUP_SETTINGS):
+        maybe_start_cleanup()
     if obs.obs_data_get_bool(settings, PN.PROP_CLIPS_DETECT_GAME_NAMES):
         GAME_INDEX_CACHE.configure(obs.obs_data_get_bool(settings, PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS))
         GAME_INDEX_CACHE.prewarm()
@@ -2790,6 +3806,7 @@ def script_load(script_settings):
 
 
 def script_unload():
+    stop_pending_moves()
     obs.timer_remove(append_clip_exe_history)
     obs.timer_remove(restart_replay_buffering_callback)
 

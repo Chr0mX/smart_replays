@@ -12,14 +12,17 @@
 #  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 #  GNU Affero General Public License for more details.
 
-from .globals import VARIABLES, CONSTANTS, ClipNamingModes, VideoNamingModes, PopupPathDisplayModes, PN
+from .globals import (VARIABLES, CONSTANTS, ClipNamingModes, VideoNamingModes, PopupPathDisplayModes, PN,
+                      LastClipActions, CleanupModes)
 from .popup_themes import DEFAULT_THEME, DEFAULT_THEME_ID
 from .game_names import GAME_INDEX_CACHE
+from .cleanup_tasks import maybe_start_cleanup
 
 from .tech import _print
 from .obs_related import get_base_path
 from .other_callbacks import restart_replay_buffering_callback, append_clip_exe_history
-from .obs_events_callbacks import (on_buffer_save_callback,
+from .obs_events_callbacks import (stop_pending_moves,
+                                   on_buffer_save_callback,
                                    on_buffer_recording_started_callback,
                                    on_buffer_recording_stopped_callback,
                                    on_video_recording_started_callback,
@@ -43,6 +46,12 @@ def script_defaults(s):
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_ENABLE_HOTKEYS, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_TEMPLATE, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_USE_ALIASES, False)
+    obs.obs_data_set_default_bool(s, PN.PROP_LASTCLIP_ENABLE, False)
+    obs.obs_data_set_default_int(s, PN.PROP_LASTCLIP_ACTION, LastClipActions.COPY_TO_CLIPBOARD.value)
+    obs.obs_data_set_default_bool(s, PN.GR_CLEANUP_SETTINGS, False)
+    obs.obs_data_set_default_int(s, PN.PROP_CLEANUP_MAX_AGE_DAYS, 30)
+    obs.obs_data_set_default_int(s, PN.PROP_CLEANUP_MAX_SIZE_GB, 0)
+    obs.obs_data_set_default_int(s, PN.PROP_CLEANUP_MODE, CleanupModes.DRY_RUN.value)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_REPLACE_PREFIX, False)
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_PREFIX_TO_REPLACE, "Replay")
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_GAME_NAMES, False)
@@ -82,6 +91,8 @@ def script_update(settings):
     VARIABLES.script_settings = settings
     _print(obs.obs_data_get_json(VARIABLES.script_settings))
     # Read the launchers' install records now (script load / option enabled), never while saving a clip in-game.
+    if obs.obs_data_get_bool(settings, PN.GR_CLEANUP_SETTINGS):
+        maybe_start_cleanup()
     if obs.obs_data_get_bool(settings, PN.PROP_CLIPS_DETECT_GAME_NAMES):
         GAME_INDEX_CACHE.configure(obs.obs_data_get_bool(settings, PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS))
         GAME_INDEX_CACHE.prewarm()
@@ -121,6 +132,7 @@ def script_load(script_settings):
 
 
 def script_unload():
+    stop_pending_moves()
     obs.timer_remove(append_clip_exe_history)
     obs.timer_remove(restart_replay_buffering_callback)
 

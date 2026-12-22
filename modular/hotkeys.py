@@ -15,6 +15,7 @@
 
 from .globals import PN, VARIABLES, ClipNamingModes
 from .save_buffer import save_buffer_with_force_mode
+from .other_callbacks import last_clip_hotkey_action
 
 import obspython as obs
 
@@ -28,7 +29,9 @@ def load_hotkeys():
          lambda pressed: save_buffer_with_force_mode(ClipNamingModes.MOST_RECORDED_PROCESS) if pressed else None),
 
         (PN.HK_SAVE_BUFFER_MODE_3, "[Smart Replays] Save buffer (active scene)",
-         lambda pressed: save_buffer_with_force_mode(ClipNamingModes.CURRENT_SCENE) if pressed else None)
+         lambda pressed: save_buffer_with_force_mode(ClipNamingModes.CURRENT_SCENE) if pressed else None),
+
+        (PN.HK_LAST_CLIP, "[Smart Replays] Copy / open the last clip", last_clip_hotkey_action)
     )
 
     for key_name, key_desc, key_callback in keys:

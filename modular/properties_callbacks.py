@@ -18,6 +18,7 @@ from .clipname_gen import gen_filename
 from .obs_related import get_base_path
 from .script_helpers import load_aliases, play_notification_sound, show_popup
 from .game_names import GAME_INDEX_CACHE
+from .cleanup_tasks import maybe_start_cleanup
 from .popup_themes import CUSTOM_THEME_ID
 
 from datetime import datetime
@@ -127,6 +128,15 @@ def rescan_games_callback(p, prop):
     obs.obs_property_set_description(obs.obs_properties_get(p, PN.TXT_CLIPS_GAME_NAMES_FOUND),
                                      GAME_INDEX_CACHE.describe())
     return True
+
+
+def run_cleanup_now_callback(*args):
+    """
+    "Run cleanup now" button: runs the clip cleanup once with the current settings (see the log).
+    """
+    if not maybe_start_cleanup(force=True):
+        print("The clip cleanup is already running.")
+    return False
 
 
 def play_success_sound_callback(*args):

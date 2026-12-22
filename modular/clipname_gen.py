@@ -14,9 +14,10 @@
 
 from .globals import VARIABLES, CONSTANTS, PN, ClipNamingModes
 
-from .tech import get_active_window_pid, get_executable_path, _print
+from .tech import get_foreground_app, _print
 from .obs_related import get_current_scene_name
 from .game_names import GAME_INDEX_CACHE
+from .app_identity import AppSample, dominant_sample, match_title_rule
 
 import obspython as obs
 from pathlib import Path
@@ -41,66 +42,84 @@ def gen_clip_base_name(mode: ClipNamingModes | None = None) -> str:
     if mode in [ClipNamingModes.CURRENT_PROCESS, ClipNamingModes.MOST_RECORDED_PROCESS]:
         if mode is ClipNamingModes.CURRENT_PROCESS:
             _print("Clip file name depends on the name of an active app (.exe file name) at the moment of clip saving.")
-            pid = get_active_window_pid()
-            executable_path = get_executable_path(pid)
-            _print(f"Current active window process ID: {pid}")
-            _print(f"Current active window executable: {executable_path}")
-
+            sample = get_foreground_app()
         else:
             _print("Clip file name depends on the name of an app (.exe file name) "
                    "that was active most of the time during the clip recording.")
-            if VARIABLES.clip_exe_history:
-                executable_path = max(VARIABLES.clip_exe_history, key=VARIABLES.clip_exe_history.count)
-            else:
-                executable_path = get_executable_path(get_active_window_pid())
+            sample = dominant_sample(VARIABLES.clip_exe_history or ()) or get_foreground_app()
+        _print(f"Active application: executable {sample.path or sample.exe_name or 'unknown'}")
 
         use_aliases = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_ALIASES)
         detect_games = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_DETECT_GAME_NAMES)
-        return resolve_process_clip_name(executable_path,
-                                         VARIABLES.aliases if use_aliases else {},
-                                         GAME_INDEX_CACHE.lookup if detect_games else None)
+        name = resolve_sample_clip_name(sample,
+                                        VARIABLES.aliases if use_aliases else {},
+                                        VARIABLES.title_rules if use_aliases else [],
+                                        GAME_INDEX_CACHE.lookup if detect_games else None)
+        if name:
+            return name
+
+        _print("The active application could not be identified (access to the process is probably blocked). "
+               "The name of the current scene is used instead.")
+        return get_current_scene_name()
 
     else:
         _print("Clip filename depends on the name of the current scene name.")
         return get_current_scene_name()
 
 
+def resolve_sample_clip_name(sample: AppSample,
+                             aliases_dict: dict[Path, str],
+                             title_rules: list[tuple[str, str]],
+                             game_lookup: Callable[[Path], str | None] | None = None) -> str | None:
+    """
+    Chooses the clip name for an application. Priority:
+      1. the user's alias for the executable or one of its parent folders;
+      2. the user's title rule matching the window title (e.g. javaw.exe running Minecraft);
+      3. the game name from the installed launchers (only if `game_lookup` is given);
+      4. the executable's file name without extension.
+    Returns None if nothing identifies the application. The window title is never written to the log.
+    """
+    if sample.path:
+        executable_path = Path(sample.path)
+        _print(f'Searching for {executable_path} in aliases list...')
+        if alias := get_alias(executable_path, aliases_dict):
+            _print(f'Alias found: {alias}.')
+            return alias
+
+    if sample.title and (rule_name := match_title_rule(sample.title, title_rules)):
+        _print(f"A title rule matched: {rule_name}.")
+        return rule_name
+
+    if sample.path:
+        if game_lookup is not None:
+            try:
+                game_name = game_lookup(executable_path)
+            except Exception:
+                _print("Game name lookup failed:")
+                _print(traceback.format_exc())
+                game_name = None
+            if game_name:
+                _print(f"Game name found: {game_name}.")
+                return game_name
+            _print(f"{executable_path} doesn't belong to any known game.")
+
+        _print(f"{executable_path} or its parents weren't found in aliases list. "
+               f"Assigning the name of the executable: {executable_path.stem}")
+        return executable_path.stem
+
+    if sample.exe_name:
+        _print(f"The folder of the executable is unknown. Assigning the name of the executable: {Path(sample.exe_name).stem}")
+        return Path(sample.exe_name).stem
+    return None
+
+
 def resolve_process_clip_name(executable_path: str | Path,
                               aliases_dict: dict[Path, str],
                               game_lookup: Callable[[Path], str | None] | None = None) -> str:
     """
-    Chooses the clip name for an executable. Priority:
-      1. the user's alias for the executable or one of its parent folders;
-      2. the game name from the installed launchers (only if `game_lookup` is given);
-      3. the executable's file name without extension.
-    A failing `game_lookup` never fails the save: it just falls through to the next rule.
-
-    :param executable_path: path of the executable.
-    :param aliases_dict: aliases to use; pass an empty dict when aliases are switched off.
-    :param game_lookup: function returning a (filename-safe) game name for an executable, or None.
+    Clip name for an executable whose path is known (alias, game name, file name; see `resolve_sample_clip_name`).
     """
-    executable_path = Path(executable_path)
-
-    _print(f'Searching for {executable_path} in aliases list...')
-    if alias := get_alias(executable_path, aliases_dict):
-        _print(f'Alias found: {alias}.')
-        return alias
-
-    if game_lookup is not None:
-        try:
-            game_name = game_lookup(executable_path)
-        except Exception:
-            _print("Game name lookup failed:")
-            _print(traceback.format_exc())
-            game_name = None
-        if game_name:
-            _print(f"Game name found: {game_name}.")
-            return game_name
-        _print(f"{executable_path} doesn't belong to any known game.")
-
-    _print(f"{executable_path} or its parents weren't found in aliases list. "
-           f"Assigning the name of the executable: {executable_path.stem}")
-    return executable_path.stem
+    return resolve_sample_clip_name(AppSample(path=str(executable_path)), aliases_dict, [], game_lookup)
 
 
 def get_alias(executable_path: str | Path, aliases_dict: dict[Path, str]) -> str | None:

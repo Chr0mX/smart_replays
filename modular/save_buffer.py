@@ -17,14 +17,29 @@ from .obs_related import get_last_replay_file_name, get_base_path
 from .clipname_gen import gen_clip_base_name, gen_filename, ensure_unique_filename, replace_filename_prefix
 from .tech import _print, create_hard_link
 
+from dataclasses import dataclass
 from pathlib import Path
 import obspython as obs
 import os
+import traceback
 
 
-def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
+@dataclass
+class ClipMovePlan:
     """
-    Moves / renames the clip OBS has just saved according to the script settings.
+    Everything decided about a clip move (clip name, destination), before any file is touched.
+    Made once per saved clip, so a retry doesn't re-read the foreground application or the settings.
+    """
+    old_path: Path
+    new_folder: Path
+    filename: str
+    clip_name: str
+    links_folder: str | None = None  # None: don't create a hard link
+
+
+def plan_clip_move(mode: ClipNamingModes | None = None) -> ClipMovePlan:
+    """
+    Decides how the clip OBS has just saved is renamed / moved, according to the script settings.
 
     * "Use file name template" off -> the clip keeps the file name OBS gave it, except that, if "replace the prefix"
       is on, the prefix OBS put in front of it (e.g. "Replay") becomes the clip name.
@@ -60,24 +75,47 @@ def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
     if save_to_folder:
         new_folder = new_folder / clip_name
 
-    new_path = new_folder / filename
-    if os.path.normcase(os.path.abspath(new_path)) == os.path.normcase(os.path.abspath(old_file_path)):
+    links_folder = None
+    if obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_CREATE_LINKS):
+        links_folder = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_CLIPS_LINKS_FOLDER_PATH)
+
+    return ClipMovePlan(old_file_path, new_folder, filename, clip_name, links_folder)
+
+
+def execute_clip_move(plan: ClipMovePlan) -> Path:
+    """
+    Moves the clip as planned and returns its final path. Raises OSError if the move fails
+    (see `is_retryable_move_error` for the errors worth retrying). The hard link is best-effort.
+    """
+    new_path = plan.new_folder / plan.filename
+    if os.path.normcase(os.path.abspath(new_path)) == os.path.normcase(os.path.abspath(plan.old_path)):
         # Without this check ensure_unique_filename() would see the clip itself and rename it to "name (1)".
         _print("The clip is already at the destination path, it is left as it is.")
-        new_path = old_file_path
+        new_path = plan.old_path
     else:
-        os.makedirs(str(new_folder), exist_ok=True)
+        os.makedirs(str(plan.new_folder), exist_ok=True)
         new_path = ensure_unique_filename(new_path)
         _print(f"New clip file path: {new_path}")
 
-        os.rename(str(old_file_path), str(new_path))
+        os.rename(str(plan.old_path), str(new_path))
         _print("Clip file successfully moved.")
-        os.utime(new_folder)
+        os.utime(plan.new_folder)
 
-    if obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_CREATE_LINKS):
-        links_folder = obs.obs_data_get_string(VARIABLES.script_settings, PN.PROP_CLIPS_LINKS_FOLDER_PATH)
-        create_hard_link(new_path, links_folder)
-    return clip_name, new_path
+    if plan.links_folder:
+        try:
+            create_hard_link(new_path, plan.links_folder)
+        except Exception:
+            _print("The hard link of the clip could not be created:")
+            _print(traceback.format_exc())
+    return new_path
+
+
+def move_clip_file(mode: ClipNamingModes | None = None) -> tuple[str, Path]:
+    """
+    Plans and executes the clip move in one go (no retries).
+    """
+    plan = plan_clip_move(mode)
+    return plan.clip_name, execute_clip_move(plan)
 
 
 def save_buffer_with_force_mode(mode: ClipNamingModes):

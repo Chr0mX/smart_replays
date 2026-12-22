@@ -83,6 +83,27 @@ Each part can be switched off independently:
 With the template and the folder sorting both off and the base path equal to OBS's recording path, the clip is not touched at all.
 All of these switches (and game names) are off by default, so a fresh install leaves OBS's clips alone until you opt in.
 
+## When the application can't be identified
+The script asks Windows for the executable of the active window with the smallest access right that gives the path (`PROCESS_QUERY_LIMITED_INFORMATION`, no right to read the process's memory). If that is denied (some anti-cheats and elevated programs), it falls back to the executable's file name from a process snapshot, and, if even that fails, to the name of the current scene, so a clip is never left unnamed. Microsoft Store (UWP) apps are resolved to the real app instead of `ApplicationFrameHost`.
+Window titles are only used through your own rules and are never written to the log. Add a rule to the aliases list:
+```
+title: Minecraft > Minecraft
+```
+It applies when the active window's title contains the text (case-insensitive). Useful for programs like `javaw.exe`. An alias for an executable or folder wins over a title rule, and a title rule wins over the game name.
+
+## Locked clips
+If the clip file is briefly locked after saving (antivirus, a sync client), the move is retried after 0.5, 1, 2 and 4 seconds without blocking OBS. If it stays locked the clip keeps the file name OBS gave it, which counts as saved. The notification is shown after the final result.
+
+## Last clip hotkey
+Optional (off by default). Set **Enable the last clip hotkey** and bind "[Smart Replays] Copy / open the last clip" in File -> Settings -> Hotkeys. The action is chosen in the script settings: copy the file to the clipboard (paste it into Discord or Explorer), show it in Explorer, or open it in the default player. Showing and opening are skipped while a fullscreen window is active, because they would minimize the game.
+
+## Clip cleanup
+Optional (off by default, group **Clip cleanup**). Deletes clips older than N days and/or keeps the total size under a limit, oldest first.
+* Only clips saved by this script **while the group is checked** are ever deleted: it keeps a list of them in `%APPDATA%\obs-smart-replays\saved_clips.json`. Your other recordings in the same folder are never touched.
+* Clips saved in the last hour and the latest clip are never deleted. A hard link of a deleted clip in the links folder is deleted too.
+* The default action is **Dry run**: the Script Log shows what would be deleted. Switch to **Delete permanently** when the list looks right (there is no Recycle Bin).
+* It runs in the background at script start and after clip saves, at most once an hour. **Run cleanup now** starts it immediately.
+
 ## Hotkeys
 You can register any hotkeys for any of the modes.
 Pressing the hotkeys will save the clip in the corresponding mode without changing the mode globally.
@@ -134,7 +155,7 @@ If the path is empty (or the file doesn't exist) a built-in sound is played: a s
 ## Pop-up notifications
 You can enable pop-up notifications, which are the same as Nvidia Shadow Play (or not ._.)
 
-The **Theme** list changes their colors: *NVIDIA (default)*, *Light*, *Midnight blue*, *Amethyst* or *Custom colors* (background, message text, success and failure accents as `#RRGGBB`). The **Preview** buttons show a pop-up with the current settings.
+The **Theme** list changes their colors: *NVIDIA (default)*, *Light*, *Midnight blue*, *Amethyst* or *Custom colors* (background, message text, success and failure accents as `#RRGGBB`). The **Preview** buttons show a pop-up with the current settings. The pop-up never takes focus from the game and ignores mouse clicks, is sharp on scaled (HiDPI) displays, and appears on the monitor of the active window. A topmost window can't be drawn over true exclusive fullscreen, so the sound notification is the reliable one there.
 
 ![popup_success](https://github.com/user-attachments/assets/0a4cc1bb-4780-4c86-918a-efeaf2b023f5)
 

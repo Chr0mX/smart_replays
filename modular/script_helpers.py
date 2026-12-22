@@ -108,6 +108,8 @@ def load_aliases(script_settings_dict: dict):
     _print("Loading aliases...")
 
     new_aliases = {}
+    new_title_rules = []
+    seen_title_patterns = set()
     aliases_list = script_settings_dict.get(PN.PROP_ALIASES_LIST)
     if aliases_list is None:
         aliases_list = CONSTANTS.DEFAULT_ALIASES
@@ -120,6 +122,19 @@ def load_aliases(script_settings_dict: dict):
         except IndexError:
             raise AliasInvalidFormat(index)
 
+        if path.lower().startswith("title:"):
+            # "title: part of the window title > ClipName": matched against the active window's title.
+            pattern = path[len("title:"):].strip()
+            if not pattern or not name:
+                raise AliasInvalidFormat(index)
+            if any(c in name for c in CONSTANTS.FILENAME_PROHIBITED_CHARS):
+                raise AliasInvalidCharacters(index)
+            if pattern.lower() in seen_title_patterns:
+                raise AliasPathAlreadyExists(index)
+            seen_title_patterns.add(pattern.lower())
+            new_title_rules.append((pattern, name))
+            continue
+
         path = os.path.expandvars(path)
         if any(i in path for i in CONSTANTS.PATH_PROHIBITED_CHARS) or any(i in name for i in CONSTANTS.FILENAME_PROHIBITED_CHARS):
             raise AliasInvalidCharacters(index)
@@ -130,4 +145,5 @@ def load_aliases(script_settings_dict: dict):
         new_aliases[Path(path)] = name
 
     VARIABLES.aliases = new_aliases
-    _print(f"{len(VARIABLES.aliases)} aliases are loaded.")
+    VARIABLES.title_rules = new_title_rules
+    _print(f"{len(VARIABLES.aliases)} aliases and {len(VARIABLES.title_rules)} title rules are loaded.")

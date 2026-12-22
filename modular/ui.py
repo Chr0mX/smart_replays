@@ -13,7 +13,10 @@
 #  GNU Affero General Public License for more details.
 
 from .popup_themes import DEFAULT_THEME, normalize_hex_color, theme_from_json
+from .popup_layout import compute_popup_geometry, font_pixels
 
+import ctypes
+from ctypes import wintypes
 import tkinter as tk
 from tkinter import font as f
 
@@ -26,6 +29,54 @@ import sys
 # You can run this script to show notification:
 # python smart_replays.py <Notification Title> <Notification Text> <Accent Color> <Theme JSON>
 # The last two arguments are optional (see popup_themes.py for the theme format).
+class PopupMonitorInfo(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD)]
+
+
+def enable_dpi_awareness():
+    """
+    Makes this pop-up process DPI-aware, so the window isn't bitmap-stretched (blurry) at a display scale above 100 %
+    and the screen size Tk reports is in real pixels. Must be called before the first Tk window is created.
+    """
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # per-monitor
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def get_foreground_monitor_rect() -> tuple[int, int, int, int] | None:
+    """
+    (left, top, width, height) of the monitor that shows the foreground window (the game), or None.
+    """
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = wintypes.HANDLE
+        user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PopupMonitorInfo)]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        info = PopupMonitorInfo()
+        info.cbSize = ctypes.sizeof(PopupMonitorInfo)
+        if not user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(info)):  # 2: nearest monitor
+            return None
+        r = info.rcMonitor
+        if r.right - r.left <= 0 or r.bottom - r.top <= 0:
+            return None
+        return r.left, r.top, r.right - r.left, r.bottom - r.top
+    except Exception:
+        return None
+
+
 class ScrollingText:
     def __init__(self,
                  canvas: tk.Canvas,
@@ -83,7 +134,8 @@ class NotificationWindow:
                  message: str,
                  primary_color: str = DEFAULT_THEME.success,
                  bg_color: str = DEFAULT_THEME.bg,
-                 text_color: str = DEFAULT_THEME.text):
+                 text_color: str = DEFAULT_THEME.text,
+                 monitor_rect: tuple[int, int, int, int] | None = None):
         self.title = title
         self.message = message
         self.primary_color = primary_color
@@ -96,9 +148,14 @@ class NotificationWindow:
         self.window.overrideredirect(True)
         self.window.attributes("-topmost", True, "-alpha", 0.99, "-transparentcolor", "#000001")
 
-        self.scr_w, self.scr_h = self.window.winfo_screenwidth(), self.window.winfo_screenheight()
-        self.wnd_w, self.wnd_h = round(self.scr_w / 6.4), round(self.scr_h / 12)
-        self.wnd_x, self.wnd_y = self.scr_w - self.wnd_w, round(self.scr_h / 10)
+        self.make_non_activating()
+
+        # The pop-up appears on the monitor of the active window (the game), or on the primary one.
+        mon_left, mon_top, self.scr_w, self.scr_h = monitor_rect or (0, 0,
+                                                                     self.window.winfo_screenwidth(),
+                                                                     self.window.winfo_screenheight())
+        self.wnd_w, self.wnd_h, self.wnd_x, self.wnd_y = compute_popup_geometry(mon_left, mon_top,
+                                                                                self.scr_w, self.scr_h)
         self.title_font_size = round(self.wnd_h / 5)
         self.message_font_size = round(self.wnd_h / 8)
         self.second_frame_padding_x = round(self.wnd_w / 40)
@@ -123,7 +180,7 @@ class NotificationWindow:
 
         self.title_label = tk.Label(self.content_frame,
                                     text=self.title,
-                                    font=("Bahnschrift", self.title_font_size, "bold"),
+                                    font=("Bahnschrift", font_pixels(self.title_font_size), "bold"),
                                     bg=self.bg_color,
                                     fg=self.primary_color)
         self.title_label.pack(anchor=tk.W)
@@ -133,7 +190,7 @@ class NotificationWindow:
         self.canvas.pack()
         self.canvas.update()
 
-        font = f.Font(family="Cascadia Mono", size=self.message_font_size)
+        font = f.Font(family="Cascadia Mono", size=font_pixels(self.message_font_size))
         self.message = ScrollingText(canvas=self.canvas,
                                      text=message,
                                      visible_area_width=self.wnd_w - self.second_frame_padding_x,
@@ -144,6 +201,32 @@ class NotificationWindow:
                                      on_finish_callback=self.on_text_anim_finished_callback,
                                      text_color=self.text_color)
 
+
+    def make_non_activating(self):
+        """
+        Makes the pop-up click-through and never activated, so showing it can't take the focus from a game
+        (which would minimize an exclusive-fullscreen one). Purely cosmetic if it fails.
+        """
+        try:
+            user32 = ctypes.windll.user32
+            user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            user32.GetAncestor.restype = wintypes.HWND
+            user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+            user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+            user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_int, ctypes.c_int, wintypes.UINT]
+            user32.SetWindowPos.restype = wintypes.BOOL
+
+            hwnd = user32.GetAncestor(self.window.winfo_id(), 2)  # GA_ROOT: the top-level window Tk wraps it in
+            ex_style = user32.GetWindowLongPtrW(hwnd, -20)  # GWL_EXSTYLE
+            # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED
+            user32.SetWindowLongPtrW(hwnd, -20, ex_style | 0x08000000 | 0x80 | 0x20 | 0x80000)
+            # SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED: apply the new style
+            user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x1 | 0x2 | 0x4 | 0x10 | 0x20)
+        except Exception:
+            pass
 
     def animate_frame(self, frame: tk.Frame, target_w, delay: float = 0.00001, speed: int = 3):
         init_w, init_h = frame.winfo_width(), self.wnd_h
@@ -185,5 +268,7 @@ if __name__ == '__main__':
     m = sys.argv[2] if len(sys.argv) > 2 else "Test Message"
     theme = theme_from_json(sys.argv[4] if len(sys.argv) > 4 else None)
     color = normalize_hex_color(sys.argv[3] if len(sys.argv) > 3 else None, theme.success)
-    NotificationWindow(t, m, color, theme.bg, theme.text).show()
+    enable_dpi_awareness()
+    monitor = get_foreground_monitor_rect()  # asked before the pop-up exists, while the game is still in front
+    NotificationWindow(t, m, color, theme.bg, theme.text, monitor).show()
     sys.exit(0)

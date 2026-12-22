@@ -25,7 +25,7 @@ user32 = ctypes.windll.user32
 
 
 class CONSTANTS:
-    VERSION = "1.1.2"
+    VERSION = "1.2.0"
     OBS_VERSION_STRING = obs.obs_get_version_string()
     OBS_VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)')
     OBS_VERSION = [int(i) for i in OBS_VERSION_RE.match(OBS_VERSION_STRING).groups()]
@@ -42,10 +42,16 @@ class CONSTANTS:
 
 class VARIABLES:
     update_available: bool = False
-    clip_exe_history: deque[Path, ...] | None = None
+    clip_exe_history: deque | None = None  # deque[AppSample], newest first
     video_exe_history: defaultdict[Path, int] | None = None  # {Path(path/to/executable): active_seconds_amount
     exe_path_on_video_stopping_event: Path | None = None
     aliases: dict[Path, str] = {}
+    title_rules: list[tuple[str, str]] = []  # [(window title part, clip name)], from "title: ... > Name" aliases
+    last_clip_path: Path | None = None
+    pending_moves: list = []  # clip moves waiting for a retry (see obs_events_callbacks.py)
+    pending_timer_active: bool = False
+    cleanup_running: bool = False
+    cleanup_last_run: float | None = None  # time.monotonic() of the last start
     script_settings = None
     hotkey_ids: dict = {}
     force_mode = None
@@ -69,6 +75,17 @@ class VideoNamingModes(Enum):
     CURRENT_SCENE = 2
 
 
+class LastClipActions(Enum):
+    COPY_TO_CLIPBOARD = 0
+    REVEAL_IN_EXPLORER = 1
+    OPEN_FILE = 2
+
+
+class CleanupModes(Enum):
+    DRY_RUN = 0
+    DELETE = 1
+
+
 class PopupPathDisplayModes(Enum):
     FULL_PATH = 0
     FOLDER_AND_FILE = 1
@@ -84,6 +101,7 @@ class PropertiesNames:
     GR_POPUP_NOTIFICATION_SETTINGS = "popup_notification_settings"
     GR_ALIASES_SETTINGS = "aliases_settings"
     GR_OTHER_SETTINGS = "other_settings"
+    GR_CLEANUP_SETTINGS = "cleanup_settings"
 
     # Clips path settings
     PROP_CLIPS_BASE_PATH = "clips_base_path"
@@ -160,6 +178,18 @@ class PropertiesNames:
     BTN_ALIASES_IMPORT = "aliases_import_btn"
 
     # Other section
+    # Last clip hotkey
+    PROP_LASTCLIP_ENABLE = "lastclip_enable"
+    PROP_LASTCLIP_ACTION = "lastclip_action"
+    TXT_LASTCLIP_DESC = "lastclip_desc"
+
+    # Clip cleanup
+    TXT_CLEANUP_DESC = "cleanup_desc"
+    PROP_CLEANUP_MAX_AGE_DAYS = "cleanup_max_age_days"
+    PROP_CLEANUP_MAX_SIZE_GB = "cleanup_max_size_gb"
+    PROP_CLEANUP_MODE = "cleanup_mode"
+    BTN_CLEANUP_RUN_NOW = "cleanup_run_now_btn"
+
     PROP_RESTART_BUFFER = "restart_buffer"
     PROP_RESTART_BUFFER_LOOP = "restart_buffer_loop"
     TXT_RESTART_BUFFER_LOOP = "restart_buffer_loop_desc"
@@ -168,6 +198,7 @@ class PropertiesNames:
     HK_SAVE_BUFFER_MODE_1 = "save_buffer_force_mode_1"
     HK_SAVE_BUFFER_MODE_2 = "save_buffer_force_mode_2"
     HK_SAVE_BUFFER_MODE_3 = "save_buffer_force_mode_3"
+    HK_LAST_CLIP = "last_clip_action"
     HK_SAVE_VIDEO_MODE_1 = "save_video_force_mode_1"
     HK_SAVE_VIDEO_MODE_2 = "save_video_force_mode_2"
     HK_SAVE_VIDEO_MODE_3 = "save_video_force_mode_3"
