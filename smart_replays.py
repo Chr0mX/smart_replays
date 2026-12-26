@@ -33,9 +33,9 @@ from dataclasses import dataclass
 from dataclasses import field
 from ctypes import wintypes
 from tkinter import font as f
+from typing import Callable
 from typing import Iterable
 from typing import Sequence
-from typing import Callable
 from typing import Any
 from typing import Iterator
 from pathlib import Path
@@ -433,6 +433,7 @@ class AppSample:
     path: str | None = None  # full path of the executable
     exe_name: str | None = None  # executable file name only (used when the path could not be read)
     title: str = ""  # window title. Only used for user rules; it is never written to the log.
+    pid: int | None = None  # process id of the application (the real app for hosted UWP apps)
 
     @property
     def key(self) -> str | None:
@@ -478,6 +479,81 @@ def match_title_rule(title: str, rules: Sequence[tuple[str, str]]) -> str | None
         if pattern and pattern.lower() in lowered:
             return name
     return None
+
+
+# Executables that are never treated as a game, even if a launcher list (e.g. the Windows installed-programs list)
+# contains them: browsers, the shell, chat / streaming / music apps and the launchers themselves. Best effort.
+NON_GAME_EXES = frozenset({
+    "explorer.exe", "brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe",
+    "discord.exe", "obs64.exe", "obs32.exe", "spotify.exe", "steam.exe", "epicgameslauncher.exe",
+    "eadesktop.exe", "battle.net.exe", "galaxyclient.exe", "upc.exe", "riotclientservices.exe",
+})
+
+STICKY_GAME_EXPIRY_S = 2 * 3600  # a game not seen in the foreground for this long stops naming clips
+
+
+@dataclass
+class GameSession:
+    key: str
+    name: str
+    pid: int | None
+    path: str
+    foreground_s: float = 0.0  # time it has been the foreground application
+    last_seen: float = 0.0  # time.monotonic() of its last foreground tick
+
+
+class GameSessionTracker:
+    """
+    Remembers which games are being played and for how long, so a clip saved while a browser or Explorer is in
+    front can still be named after the game that has been running for a long time.
+    Time is counted only while the game is the foreground application. Pure: the caller supplies the clock.
+    """
+    MAX_TICK_S = 5.0  # longer gaps (OBS busy, the buffer was restarting) are not counted as played time
+
+    def __init__(self):
+        self.sessions: dict[str, GameSession] = {}
+        self._last_tick: float | None = None
+
+    def observe(self, game: tuple[str, str, int | None, str] | None, now: float):
+        """
+        One look at the foreground application (call about once per second).
+
+        :param game: (key, clip name, pid, executable path) if the foreground application is a game, else None.
+        :param now: time.monotonic().
+        """
+        elapsed = 0.0 if self._last_tick is None else min(max(now - self._last_tick, 0.0), self.MAX_TICK_S)
+        self._last_tick = now
+        if game is None:
+            return
+        key, name, pid, path = game
+        session = self.sessions.get(key)
+        if session is None or (pid is not None and session.pid is not None and pid != session.pid):
+            # first time, or the game was restarted (new process): its time starts from zero
+            session = self.sessions[key] = GameSession(key, name, pid, path)
+        session.name = name
+        session.pid = pid if pid is not None else session.pid
+        session.foreground_s += elapsed
+        session.last_seen = now
+
+    def sticky(self,
+               now: float,
+               min_foreground_s: float,
+               is_alive: Callable[[GameSession], bool],
+               expiry_s: float = STICKY_GAME_EXPIRY_S) -> GameSession | None:
+        """
+        The game that should name a clip while something else is in front: still running, played for at least
+        `min_foreground_s`, seen in the foreground within `expiry_s`. The most recently played one wins.
+        Games that are no longer running are forgotten.
+        """
+        best = None
+        for key, session in list(self.sessions.items()):
+            if not is_alive(session):
+                del self.sessions[key]
+                continue
+            if session.foreground_s >= min_foreground_s and now - session.last_seen <= expiry_s:
+                if best is None or session.last_seen > best.last_seen:
+                    best = session
+        return best
 
 
 # -------------------- file_ops.py --------------------
@@ -698,7 +774,7 @@ user32 = ctypes.windll.user32
 
 
 class CONSTANTS:
-    VERSION = "1.2.0"
+    VERSION = "1.3.0"
     OBS_VERSION_STRING = obs.obs_get_version_string()
     OBS_VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)')
     OBS_VERSION = [int(i) for i in OBS_VERSION_RE.match(OBS_VERSION_STRING).groups()]
@@ -721,6 +797,7 @@ class VARIABLES:
     aliases: dict[Path, str] = {}
     title_rules: list[tuple[str, str]] = []  # [(window title part, clip name)], from "title: ... > Name" aliases
     last_clip_path: Path | None = None
+    game_tracker = GameSessionTracker()
     pending_moves: list = []  # clip moves waiting for a retry (see obs_events_callbacks.py)
     pending_timer_active: bool = False
     cleanup_running: bool = False
@@ -795,6 +872,8 @@ class PropertiesNames:
     PROP_CLIPS_USE_ALIASES = "clips_use_aliases"
     PROP_CLIPS_DETECT_GAME_NAMES = "clips_detect_game_names"
     PROP_CLIPS_DETECT_WINDOWS_PROGRAMS = "clips_detect_windows_programs"
+    PROP_STICKY_GAME_ENABLE = "sticky_game_enable"
+    PROP_STICKY_GAME_MINUTES = "sticky_game_minutes"
     TXT_CLIPS_GAME_NAMES_DESC = "clips_game_names_desc"
     TXT_CLIPS_GAME_NAMES_FOUND = "clips_game_names_found"
     BTN_CLIPS_RESCAN_GAMES = "clips_rescan_games_btn"
@@ -1717,6 +1796,21 @@ def setup_clip_paths_settings(group_obj):
         "Rescan installed games",
         rescan_games_callback,
     )
+
+    # ----- Keep the game's name -----
+    add_tip(obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_STICKY_GAME_ENABLE,
+        description="Keep the game's name after switching away",
+    ), "When the active window is not a game at the moment of saving (browser, Explorer...), a game you have played "
+       "for the time below that is still running names the clip. Uses the game list above: games it doesn't "
+       "know are not tracked. Browsers, Explorer and launchers are never counted as games.")
+    add_tip(obs.obs_properties_add_int(
+        props=group_obj,
+        name=PN.PROP_STICKY_GAME_MINUTES,
+        description="...after playing for (min)",
+        min=1, max=600, step=1
+    ), "Time the game has been the active window. A game that has not been active for 2 hours stops counting.")
 
     # ----- Clip file name format -----
     use_template_prop = add_tip(obs.obs_properties_add_bool(
@@ -2698,14 +2792,25 @@ def get_foreground_app() -> AppSample:
 
         path = _query_image_path(pid.value)
         exe_name = Path(path).name if path else _toolhelp_exe_name(pid.value)
+        real_pid, real_pid_found = pid.value, False
         if exe_name and exe_name.lower() == "applicationframehost.exe":
             real_pid = _real_app_pid(hwnd, pid.value)
             if real_pid != pid.value:
+                real_pid_found = True
                 path = _query_image_path(real_pid)
                 exe_name = Path(path).name if path else _toolhelp_exe_name(real_pid)
-        return AppSample(path=path, exe_name=None if path else exe_name, title=title)
+        app_pid = real_pid if real_pid_found else pid.value
+        return AppSample(path=path, exe_name=None if path else exe_name, title=title, pid=app_pid or None)
     except Exception:
         return AppSample()
+
+
+def is_process_running(pid: int | None, expected_path: str) -> bool:
+    """
+    True if process `pid` is running the executable `expected_path` (the path check guards against a reused pid).
+    """
+    path = _query_image_path(pid)
+    return path is not None and os.path.normcase(path) == os.path.normcase(expected_path)
 
 
 def get_executable_path(pid: int) -> Path:
@@ -3083,8 +3188,22 @@ def gen_clip_base_name(mode: ClipNamingModes | None = None) -> str:
 
         use_aliases = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_ALIASES)
         detect_games = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_DETECT_GAME_NAMES)
+        aliases = VARIABLES.aliases if use_aliases else {}
+        sticky_game = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_STICKY_GAME_ENABLE)
+        detect_games = detect_games or sticky_game  # the same names in the game and after switching away from it
+
+        # A game that has been played for a long time keeps naming the clips while something else is in front.
+        if sticky_game and identify_game(sample, aliases, GAME_INDEX_CACHE.lookup) is None:
+            minutes = obs.obs_data_get_int(VARIABLES.script_settings, PN.PROP_STICKY_GAME_MINUTES)
+            game = VARIABLES.game_tracker.sticky(time.monotonic(), minutes * 60,
+                                                 lambda s: is_process_running(s.pid, s.path))
+            if game is not None:
+                _print(f"The active application is not a game, but {game.name} is still running after "
+                       f"{game.foreground_s / 60:.0f} minutes of play. The clip is named after the game.")
+                return game.name
+
         name = resolve_sample_clip_name(sample,
-                                        VARIABLES.aliases if use_aliases else {},
+                                        aliases,
                                         VARIABLES.title_rules if use_aliases else [],
                                         GAME_INDEX_CACHE.lookup if detect_games else None)
         if name:
@@ -3097,6 +3216,25 @@ def gen_clip_base_name(mode: ClipNamingModes | None = None) -> str:
     else:
         _print("Clip filename depends on the name of the current scene name.")
         return get_current_scene_name()
+
+
+def identify_game(sample: AppSample,
+                  aliases_dict: dict[Path, str],
+                  game_lookup: Callable[[Path], str | None]) -> str | None:
+    """
+    Clip name of the application if it is a game (it lives in a folder the game launchers know about), else None.
+    Browsers, the shell and launchers are never games (see NON_GAME_EXES). A user alias only changes the name.
+    """
+    if not sample.path or Path(sample.path).name.lower() in NON_GAME_EXES:
+        return None
+    path = Path(sample.path)
+    try:
+        game_name = game_lookup(path)
+    except Exception:
+        return None
+    if not game_name:
+        return None
+    return get_alias(path, aliases_dict) or game_name
 
 
 def resolve_sample_clip_name(sample: AppSample,
@@ -3559,6 +3697,19 @@ def append_clip_exe_history():
         sample = get_foreground_app()
         if not sample.is_empty:
             VARIABLES.clip_exe_history.appendleft(sample)
+        track_foreground_game(sample)
+
+
+def track_foreground_game(sample):
+    """
+    Feeds the "keep the game's name" tracker (only when that option is on): is the foreground application a game?
+    """
+    if not obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_STICKY_GAME_ENABLE):
+        return
+    use_aliases = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_ALIASES)
+    name = identify_game(sample, VARIABLES.aliases if use_aliases else {}, GAME_INDEX_CACHE.lookup)
+    game = (sample.key, name, sample.pid, sample.path) if name else None
+    VARIABLES.game_tracker.observe(game, time.monotonic())
 
 
 def append_video_exe_history():
@@ -3730,6 +3881,8 @@ def script_defaults(s):
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_PREFIX_TO_REPLACE, "Replay")
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_GAME_NAMES, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS, False)
+    obs.obs_data_set_default_bool(s, PN.PROP_STICKY_GAME_ENABLE, False)
+    obs.obs_data_set_default_int(s, PN.PROP_STICKY_GAME_MINUTES, 30)
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_LINKS_FOLDER_PATH, str(get_base_path() / '_links'))
 
     # obs.obs_data_set_default_int(s, PN.PROP_VIDEOS_NAMING_MODE, VideoNamingModes.MOST_RECORDED_PROCESS.value)
@@ -3767,7 +3920,8 @@ def script_update(settings):
     # Read the launchers' install records now (script load / option enabled), never while saving a clip in-game.
     if obs.obs_data_get_bool(settings, PN.GR_CLEANUP_SETTINGS):
         maybe_start_cleanup()
-    if obs.obs_data_get_bool(settings, PN.PROP_CLIPS_DETECT_GAME_NAMES):
+    if (obs.obs_data_get_bool(settings, PN.PROP_CLIPS_DETECT_GAME_NAMES)
+            or obs.obs_data_get_bool(settings, PN.PROP_STICKY_GAME_ENABLE)):
         GAME_INDEX_CACHE.configure(obs.obs_data_get_bool(settings, PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS))
         GAME_INDEX_CACHE.prewarm()
     _print("Script updated")

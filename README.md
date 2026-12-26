@@ -72,6 +72,9 @@ Executable names rarely match game titles (`project8.exe` is *Deadlock*). When *
 Priority: your [custom names](#custom-names) first, then the launcher's game name, then the `.exe` name. Characters that are not allowed in file names are replaced (`DOOM: The Dark Ages` -> `DOOM - The Dark Ages`). The optional **Also use installed programs from Windows** switch adds the Windows "Uninstall" list, which most other clients (EA app, Ubisoft Connect, Battle.net, Riot, Rockstar, Wargaming, HoYoPlay...) fill in for their games; it can also contain non-game apps, so it is off by default and has the lowest priority. Anything not found keeps its `.exe` name; add a custom name for it. The list is read once, in the background, when the script loads (or when you enable the option). Nothing is scanned while you play or save a clip; a game installed later needs the **Rescan installed games** button or an OBS restart.
 This option is off by default.
 
+## Keeping the game's name after switching away
+Optional (off by default): **Keep the game's name after switching away**. The script notes how long a game (an application in a folder known to the game list above) has been the active window. If, when you save a clip, the active window is not a game (Brave, Explorer, Discord...), a game that you have played for at least N minutes (default 30) and that is still running names the clip instead. Browsers, Explorer and launchers are never treated as games. A game that has not been the active window for 2 hours stops counting, and a game that has exited is forgotten. A game the list doesn't know is not tracked; the option also makes game names apply while you are in the game. It works with both "active app" modes: in "most recorded" mode the game wins over a browser that dominated the buffer.
+
 ## Keeping OBS file names
 Each part can be switched off independently:
 * **Use file name template** off: the clip keeps the file name OBS gave it.

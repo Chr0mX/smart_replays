@@ -18,6 +18,8 @@ from .obs_related import get_replay_buffer_max_time, restart_replay_buffering
 from .tech import (get_time_since_last_input, get_active_window_pid, get_executable_path, get_foreground_app,
                    copy_file_to_clipboard, is_foreground_fullscreen, _print)
 from .script_helpers import show_popup
+from .clipname_gen import identify_game
+from .game_names import GAME_INDEX_CACHE
 
 import obspython as obs
 from threading import Thread
@@ -25,6 +27,7 @@ from contextlib import suppress
 from pathlib import Path
 import os
 import subprocess
+import time
 import traceback
 
 
@@ -62,6 +65,19 @@ def append_clip_exe_history():
         sample = get_foreground_app()
         if not sample.is_empty:
             VARIABLES.clip_exe_history.appendleft(sample)
+        track_foreground_game(sample)
+
+
+def track_foreground_game(sample):
+    """
+    Feeds the "keep the game's name" tracker (only when that option is on): is the foreground application a game?
+    """
+    if not obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_STICKY_GAME_ENABLE):
+        return
+    use_aliases = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_ALIASES)
+    name = identify_game(sample, VARIABLES.aliases if use_aliases else {}, GAME_INDEX_CACHE.lookup)
+    game = (sample.key, name, sample.pid, sample.path) if name else None
+    VARIABLES.game_tracker.observe(game, time.monotonic())
 
 
 def append_video_exe_history():

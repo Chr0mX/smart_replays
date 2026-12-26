@@ -1034,5 +1034,153 @@ class PopupLayoutTests(unittest.TestCase):
         self.assertIn(sr.PN.GR_CLEANUP_SETTINGS, names)
 
 
+class GameSessionTrackerTests(unittest.TestCase):
+    GAME = ("/games/apex.exe", "Apex Legends", 100, "/games/apex.exe")
+
+    def play(self, tracker, seconds, game=GAME, start=0.0):
+        for i in range(int(seconds)):
+            tracker.observe(game, start + i)
+        return start + seconds
+
+    def test_only_foreground_time_counts_and_gaps_are_capped(self):
+        tracker = sr.GameSessionTracker()
+        now = self.play(tracker, 600)
+        for i in range(600):  # 10 minutes in the browser
+            tracker.observe(None, now + i)
+        now += 600
+        tracker.observe(self.GAME, now + 3600)  # OBS was frozen for an hour: counts as one capped tick
+        session = tracker.sessions[self.GAME[0]]
+        self.assertAlmostEqual(session.foreground_s, 599 + sr.GameSessionTracker.MAX_TICK_S, delta=1)
+
+    def test_sticky_needs_the_play_time_a_running_process_and_a_recent_foreground(self):
+        tracker = sr.GameSessionTracker()
+        now = self.play(tracker, 29 * 60)
+        alive = lambda s: True
+        self.assertIsNone(tracker.sticky(now, 1800, alive))  # 29 minutes: not yet
+        now = self.play(tracker, 120, start=now)
+        self.assertEqual(tracker.sticky(now, 1800, alive).name, "Apex Legends")
+        self.assertIsNone(tracker.sticky(now + 3 * 3600, 1800, alive))  # not in front for 3 hours
+        self.assertEqual(tracker.sticky(now + 3600, 1800, alive).name, "Apex Legends")
+
+    def test_a_game_that_exited_is_forgotten(self):
+        tracker = sr.GameSessionTracker()
+        now = self.play(tracker, 2000)
+        self.assertIsNone(tracker.sticky(now, 1800, lambda s: False))
+        self.assertEqual(tracker.sessions, {})
+        self.assertIsNone(tracker.sticky(now, 1800, lambda s: True))  # and it doesn't come back
+
+    def test_a_restarted_game_starts_from_zero_and_the_latest_game_wins(self):
+        tracker = sr.GameSessionTracker()
+        now = self.play(tracker, 2000)
+        restarted = ("/games/apex.exe", "Apex Legends", 555, "/games/apex.exe")
+        now = self.play(tracker, 60, game=restarted, start=now)
+        self.assertIsNone(tracker.sticky(now, 1800, lambda s: True))
+
+        other = ("/games/other.exe", "Other Game", 7, "/games/other.exe")
+        tracker = sr.GameSessionTracker()
+        now = self.play(tracker, 2000)
+        now = self.play(tracker, 2000, game=other, start=now)
+        self.assertEqual(tracker.sticky(now, 1800, lambda s: True).name, "Other Game")
+
+
+class StickyGameNamingTests(unittest.TestCase):
+    GAME_EXE = "/games/EA Games/Apex/r5apex_dx12.exe"
+    BRAVE = "/apps/Brave/brave.exe"
+
+    def setUp(self):
+        sr.VARIABLES.aliases = {}
+        sr.VARIABLES.title_rules = []
+        sr.VARIABLES.game_tracker = sr.GameSessionTracker()
+        self.lookup = lambda path: "Apex Legends" if "apex" in str(path).lower() else None
+        for p in (mock.patch.object(sr.GAME_INDEX_CACHE, "lookup", side_effect=lambda p: self.lookup(p)),
+                  mock.patch.object(sr, "is_process_running", return_value=True),
+                  mock.patch.object(sr, "get_current_scene_name", return_value="Scene")):
+            p.start()
+            self.addCleanup(p.stop)
+        self.now = 1000.0
+
+    def play_apex(self, minutes):
+        sample = sr.AppSample(path=self.GAME_EXE, pid=42)
+        for i in range(int(minutes * 60)):
+            sr.VARIABLES.game_tracker.observe((sample.key, "Apex Legends", 42, self.GAME_EXE), self.now + i)
+        self.now += minutes * 60
+
+    def name_with(self, foreground_path, mode=sr.ClipNamingModes.CURRENT_PROCESS, **settings):
+        fresh_settings(**settings)
+        with mock.patch.object(sr, "get_foreground_app", return_value=sr.AppSample(path=foreground_path, pid=9)), \
+                mock.patch.object(sr.time, "monotonic", return_value=self.now):
+            return sr.gen_clip_base_name(mode)
+
+    def test_browser_in_front_after_a_long_game_session_keeps_the_game_name(self):
+        self.play_apex(31)
+        self.assertEqual(self.name_with(self.BRAVE, **{sr.PN.PROP_STICKY_GAME_ENABLE: True}), "Apex Legends")
+
+    def test_explorer_and_the_desktop_too(self):
+        self.play_apex(31)
+        for exe in ("C:/Windows/explorer.exe", self.BRAVE):
+            self.assertEqual(self.name_with(exe, **{sr.PN.PROP_STICKY_GAME_ENABLE: True}), "Apex Legends")
+
+    def test_short_session_option_off_or_game_closed_use_the_normal_name(self):
+        self.play_apex(10)
+        self.assertEqual(self.name_with(self.BRAVE, **{sr.PN.PROP_STICKY_GAME_ENABLE: True}), "brave")
+        self.play_apex(25)
+        self.assertEqual(self.name_with(self.BRAVE), "brave")  # option off
+        with mock.patch.object(sr, "is_process_running", return_value=False):
+            self.assertEqual(self.name_with(self.BRAVE, **{sr.PN.PROP_STICKY_GAME_ENABLE: True}), "brave")
+
+    def test_minutes_setting_is_respected(self):
+        self.play_apex(12)
+        settings = {sr.PN.PROP_STICKY_GAME_ENABLE: True, sr.PN.PROP_STICKY_GAME_MINUTES: 10}
+        self.assertEqual(self.name_with(self.BRAVE, **settings), "Apex Legends")
+
+    def test_the_game_in_front_is_named_normally_and_another_game_wins_over_a_remembered_one(self):
+        self.play_apex(40)
+        self.lookup = lambda path: {"apex": "Apex Legends", "other": "Other Game"}.get(
+            next((k for k in ("apex", "other") if k in str(path).lower()), ""))
+        settings = {sr.PN.PROP_STICKY_GAME_ENABLE: True}
+        self.assertEqual(self.name_with(self.GAME_EXE, **settings), "Apex Legends")  # same name in the game itself
+        self.assertEqual(self.name_with("/games/other/other.exe",
+                                        **{**settings, sr.PN.PROP_CLIPS_DETECT_GAME_NAMES: True}), "Other Game")
+
+    def test_most_recorded_mode_prefers_the_game_over_a_browser_dominating_the_buffer(self):
+        self.play_apex(40)
+        browser = sr.AppSample(path=self.BRAVE, pid=9)
+        sr.VARIABLES.clip_exe_history = sr.deque([browser] * 50, maxlen=900)
+        try:
+            self.assertEqual(self.name_with(self.BRAVE, mode=sr.ClipNamingModes.MOST_RECORDED_PROCESS,
+                                            **{sr.PN.PROP_STICKY_GAME_ENABLE: True}), "Apex Legends")
+        finally:
+            sr.VARIABLES.clip_exe_history = None
+
+    def test_identify_game(self):
+        lookup = lambda p: "Apex Legends"
+        self.assertEqual(sr.identify_game(sr.AppSample(path=self.GAME_EXE), {}, lookup), "Apex Legends")
+        self.assertEqual(sr.identify_game(sr.AppSample(path=self.GAME_EXE),
+                                          {Path("/games/EA Games"): "Apex"}, lookup), "Apex")
+        for exe in ("C:/x/Brave.exe", "C:/Windows/EXPLORER.EXE", "C:/x/Discord.exe"):
+            self.assertIsNone(sr.identify_game(sr.AppSample(path=exe), {}, lookup), exe)  # even if a list knows them
+        self.assertIsNone(sr.identify_game(sr.AppSample(exe_name="game.exe"), {}, lookup))
+        self.assertIsNone(sr.identify_game(sr.AppSample(path=self.GAME_EXE), {}, lambda p: None))
+
+        def boom(_):
+            raise OSError("x")
+
+        self.assertIsNone(sr.identify_game(sr.AppSample(path=self.GAME_EXE), {}, boom))
+
+    def test_the_timer_feeds_the_tracker_only_when_the_option_is_on(self):
+        sample = sr.AppSample(path=self.GAME_EXE, pid=42)
+        with mock.patch.object(sr, "get_foreground_app", return_value=sample):
+            sr.VARIABLES.clip_exe_history = sr.deque(maxlen=10)
+            try:
+                fresh_settings()
+                sr.append_clip_exe_history()
+                self.assertEqual(sr.VARIABLES.game_tracker.sessions, {})
+                fresh_settings(**{sr.PN.PROP_STICKY_GAME_ENABLE: True})
+                sr.append_clip_exe_history()
+                self.assertEqual([s.name for s in sr.VARIABLES.game_tracker.sessions.values()], ["Apex Legends"])
+            finally:
+                sr.VARIABLES.clip_exe_history = None
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -208,6 +208,21 @@ def setup_clip_paths_settings(group_obj):
         rescan_games_callback,
     )
 
+    # ----- Keep the game's name -----
+    add_tip(obs.obs_properties_add_bool(
+        props=group_obj,
+        name=PN.PROP_STICKY_GAME_ENABLE,
+        description="Keep the game's name after switching away",
+    ), "When the active window is not a game at the moment of saving (browser, Explorer...), a game you have played "
+       "for the time below that is still running names the clip. Uses the game list above: games it doesn't "
+       "know are not tracked. Browsers, Explorer and launchers are never counted as games.")
+    add_tip(obs.obs_properties_add_int(
+        props=group_obj,
+        name=PN.PROP_STICKY_GAME_MINUTES,
+        description="...after playing for (min)",
+        min=1, max=600, step=1
+    ), "Time the game has been the active window. A game that has not been active for 2 hours stops counting.")
+
     # ----- Clip file name format -----
     use_template_prop = add_tip(obs.obs_properties_add_bool(
         props=group_obj,

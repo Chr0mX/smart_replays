@@ -56,6 +56,8 @@ def script_defaults(s):
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_PREFIX_TO_REPLACE, "Replay")
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_GAME_NAMES, False)
     obs.obs_data_set_default_bool(s, PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS, False)
+    obs.obs_data_set_default_bool(s, PN.PROP_STICKY_GAME_ENABLE, False)
+    obs.obs_data_set_default_int(s, PN.PROP_STICKY_GAME_MINUTES, 30)
     obs.obs_data_set_default_string(s, PN.PROP_CLIPS_LINKS_FOLDER_PATH, str(get_base_path() / '_links'))
 
     # obs.obs_data_set_default_int(s, PN.PROP_VIDEOS_NAMING_MODE, VideoNamingModes.MOST_RECORDED_PROCESS.value)
@@ -93,7 +95,8 @@ def script_update(settings):
     # Read the launchers' install records now (script load / option enabled), never while saving a clip in-game.
     if obs.obs_data_get_bool(settings, PN.GR_CLEANUP_SETTINGS):
         maybe_start_cleanup()
-    if obs.obs_data_get_bool(settings, PN.PROP_CLIPS_DETECT_GAME_NAMES):
+    if (obs.obs_data_get_bool(settings, PN.PROP_CLIPS_DETECT_GAME_NAMES)
+            or obs.obs_data_get_bool(settings, PN.PROP_STICKY_GAME_ENABLE)):
         GAME_INDEX_CACHE.configure(obs.obs_data_get_bool(settings, PN.PROP_CLIPS_DETECT_WINDOWS_PROGRAMS))
         GAME_INDEX_CACHE.prewarm()
     _print("Script updated")

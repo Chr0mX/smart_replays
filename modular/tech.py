@@ -236,14 +236,25 @@ def get_foreground_app() -> AppSample:
 
         path = _query_image_path(pid.value)
         exe_name = Path(path).name if path else _toolhelp_exe_name(pid.value)
+        real_pid, real_pid_found = pid.value, False
         if exe_name and exe_name.lower() == "applicationframehost.exe":
             real_pid = _real_app_pid(hwnd, pid.value)
             if real_pid != pid.value:
+                real_pid_found = True
                 path = _query_image_path(real_pid)
                 exe_name = Path(path).name if path else _toolhelp_exe_name(real_pid)
-        return AppSample(path=path, exe_name=None if path else exe_name, title=title)
+        app_pid = real_pid if real_pid_found else pid.value
+        return AppSample(path=path, exe_name=None if path else exe_name, title=title, pid=app_pid or None)
     except Exception:
         return AppSample()
+
+
+def is_process_running(pid: int | None, expected_path: str) -> bool:
+    """
+    True if process `pid` is running the executable `expected_path` (the path check guards against a reused pid).
+    """
+    path = _query_image_path(pid)
+    return path is not None and os.path.normcase(path) == os.path.normcase(expected_path)
 
 
 def get_executable_path(pid: int) -> Path:

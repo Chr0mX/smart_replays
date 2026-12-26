@@ -12,6 +12,8 @@
 #  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 #  GNU Affero General Public License for more details.
 
+from .app_identity import GameSessionTracker
+
 import sys
 from enum import Enum
 import ctypes
@@ -25,7 +27,7 @@ user32 = ctypes.windll.user32
 
 
 class CONSTANTS:
-    VERSION = "1.2.0"
+    VERSION = "1.3.0"
     OBS_VERSION_STRING = obs.obs_get_version_string()
     OBS_VERSION_RE = re.compile(r'(\d+)\.(\d+)\.(\d+)')
     OBS_VERSION = [int(i) for i in OBS_VERSION_RE.match(OBS_VERSION_STRING).groups()]
@@ -48,6 +50,7 @@ class VARIABLES:
     aliases: dict[Path, str] = {}
     title_rules: list[tuple[str, str]] = []  # [(window title part, clip name)], from "title: ... > Name" aliases
     last_clip_path: Path | None = None
+    game_tracker = GameSessionTracker()
     pending_moves: list = []  # clip moves waiting for a retry (see obs_events_callbacks.py)
     pending_timer_active: bool = False
     cleanup_running: bool = False
@@ -122,6 +125,8 @@ class PropertiesNames:
     PROP_CLIPS_USE_ALIASES = "clips_use_aliases"
     PROP_CLIPS_DETECT_GAME_NAMES = "clips_detect_game_names"
     PROP_CLIPS_DETECT_WINDOWS_PROGRAMS = "clips_detect_windows_programs"
+    PROP_STICKY_GAME_ENABLE = "sticky_game_enable"
+    PROP_STICKY_GAME_MINUTES = "sticky_game_minutes"
     TXT_CLIPS_GAME_NAMES_DESC = "clips_game_names_desc"
     TXT_CLIPS_GAME_NAMES_FOUND = "clips_game_names_found"
     BTN_CLIPS_RESCAN_GAMES = "clips_rescan_games_btn"

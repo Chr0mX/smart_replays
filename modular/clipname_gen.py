@@ -17,12 +17,14 @@ from .globals import VARIABLES, CONSTANTS, PN, ClipNamingModes
 from .tech import get_foreground_app, _print
 from .obs_related import get_current_scene_name
 from .game_names import GAME_INDEX_CACHE
-from .app_identity import AppSample, dominant_sample, match_title_rule
+from .app_identity import AppSample, NON_GAME_EXES, dominant_sample, match_title_rule
+from .tech import is_process_running
 
 import obspython as obs
 from pathlib import Path
 from datetime import datetime
 from typing import Callable
+import time
 import traceback
 
 
@@ -51,8 +53,22 @@ def gen_clip_base_name(mode: ClipNamingModes | None = None) -> str:
 
         use_aliases = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_USE_ALIASES)
         detect_games = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_CLIPS_DETECT_GAME_NAMES)
+        aliases = VARIABLES.aliases if use_aliases else {}
+        sticky_game = obs.obs_data_get_bool(VARIABLES.script_settings, PN.PROP_STICKY_GAME_ENABLE)
+        detect_games = detect_games or sticky_game  # the same names in the game and after switching away from it
+
+        # A game that has been played for a long time keeps naming the clips while something else is in front.
+        if sticky_game and identify_game(sample, aliases, GAME_INDEX_CACHE.lookup) is None:
+            minutes = obs.obs_data_get_int(VARIABLES.script_settings, PN.PROP_STICKY_GAME_MINUTES)
+            game = VARIABLES.game_tracker.sticky(time.monotonic(), minutes * 60,
+                                                 lambda s: is_process_running(s.pid, s.path))
+            if game is not None:
+                _print(f"The active application is not a game, but {game.name} is still running after "
+                       f"{game.foreground_s / 60:.0f} minutes of play. The clip is named after the game.")
+                return game.name
+
         name = resolve_sample_clip_name(sample,
-                                        VARIABLES.aliases if use_aliases else {},
+                                        aliases,
                                         VARIABLES.title_rules if use_aliases else [],
                                         GAME_INDEX_CACHE.lookup if detect_games else None)
         if name:
@@ -65,6 +81,25 @@ def gen_clip_base_name(mode: ClipNamingModes | None = None) -> str:
     else:
         _print("Clip filename depends on the name of the current scene name.")
         return get_current_scene_name()
+
+
+def identify_game(sample: AppSample,
+                  aliases_dict: dict[Path, str],
+                  game_lookup: Callable[[Path], str | None]) -> str | None:
+    """
+    Clip name of the application if it is a game (it lives in a folder the game launchers know about), else None.
+    Browsers, the shell and launchers are never games (see NON_GAME_EXES). A user alias only changes the name.
+    """
+    if not sample.path or Path(sample.path).name.lower() in NON_GAME_EXES:
+        return None
+    path = Path(sample.path)
+    try:
+        game_name = game_lookup(path)
+    except Exception:
+        return None
+    if not game_name:
+        return None
+    return get_alias(path, aliases_dict) or game_name
 
 
 def resolve_sample_clip_name(sample: AppSample,
